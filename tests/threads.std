@@ -1,0 +1,16 @@
+sum of squares 385
+thread thread_12(1) waited already
+local 10, global 100
+x=20
+1 1
+spin done
+consumed 55
+1 2 3 4 5 
+receive timed out
+doubled 42
+finished thread: receive fails
+1024 2 2
+123 0
+3 m 2
+critical
+done

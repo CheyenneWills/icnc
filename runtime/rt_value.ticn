@@ -1,0 +1,677 @@
+#
+# rt_value.ticn -- variables, conversions, csets, comparison and hashing,
+# in typed Icon (see compiler/sysgen.icn).
+#
+
+$include "rt_types.ticn"
+
+external rt_window_kw_get(int32, *Desc)
+external dl_sort_numeric : word        # the configured Unicon's (rt_builtin.ticn)
+external dl_real_digits : word
+external rt_window_kw_set(int32, *Desc) : int32
+
+$define KW_Subject  0
+$define KW_Pos      1
+$define KW_Random   2
+$define KW_Trace    3
+$define KW_Error    4
+$define KW_Dump     5
+$define KW_Progname 6
+$define T_Null      0
+$define T_External  19
+$define INT64_MAX   9223372036854775807
+
+external k_subject : Desc
+external k_progname : Desc
+external k_trace : word
+external k_error : word
+external k_dump : word
+external rt_fatal(*byte) : noreturn
+external rt_strbuf(word) : *byte
+external rt_strdup(*byte, word) : Desc
+external rt_dbm_deref(*File, *Desc, *Desc)
+external rt_dbm_store(*File, *Desc, *Desc) : int32
+external big_parse(*byte, int32, int32, *Desc) : int32
+external big_tostr(*Desc) : Desc
+external big_hash(*Desc) : uword
+external rt_ext_cmp(*Desc, *Desc) : word
+external strtod(*byte, *byte) : double
+external strtoull(*byte, *byte, int32) : uword
+external strlen(*byte) : uword
+external snprintf(*byte, uword, *byte, ...) : int32
+external malloc(uword) : *byte
+external free(*byte)
+external __errno_location() : *int32
+external mkint(*Desc, word)
+external mkreal(*Desc, double)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external dval(*Desc) : double
+
+inline isdigit, isspace, isalpha
+
+procedure .isdigit(c:word) : int32
+    if c >= 48 & c <= 57 then return 1
+    return 0
+end
+
+procedure .isalpha(c:word) : int32
+    if (c >= 65 & c <= 90) | (c >= 97 & c <= 122) then return 1
+    return 0
+end
+
+procedure .isspace(c:word) : int32
+    if c = (32 | 9 | 10 | 11 | 12 | 13) then return 1
+    return 0
+end
+
+procedure .mkstrd(d:*Desc, s:*byte, n:word)
+    d.dw := n
+    d.v := s
+end
+
+#---------------------------------------------------------------------------
+# Variables.
+#---------------------------------------------------------------------------
+
+procedure .deref(s:*Desc, d:*Desc)
+    local tv:*Tvsubs, str:Desc, tt:*Tvtbl, e:*Telem, k:*Tvkywd, p:*byte, t:word, src:*Desc
+    if iand(s.dw, F_Nqual + F_Var) ~= F_Nqual + F_Var then {
+        d[0] := s
+        return
+    }
+    if iand(s.dw, F_Typecode) = 0 then {
+        src := s.v                      # a plain variable: the descriptor it points to
+        d[0] := src
+        return
+    }
+    t := dtype(s)
+    if t = T_Tvsubs then {
+        tv := s.v
+        deref(tv.var, str)
+        if isqual(str) = 0 & rt_cnv_str(str, str) = 0 then rt_error(103, str)
+        if tv.pos + tv.len - 1 > str.dw then rt_error(205, &null)
+        p := str.v
+        mkstrd(d, p + tv.pos - 1, tv.len)
+        return
+    }
+    if t = T_Tvtbl then {
+        tt := s.v
+        if tt.t.title = T_File then {
+            rt_dbm_deref(tt.t, tt.key, d)
+            return
+        }
+        e := table_lookup(tt.t, tt.key, hashdesc(tt.key))
+        if \e then d[0] := e.val
+        else d[0] := tt.t.def
+        return
+    }
+    if t = T_Tvkywd then {
+        k := s.v
+        if k.kind = KW_Subject then d[0] := k_subject
+        else if k.kind = KW_Pos then mkint(d, k_pos)
+        else if k.kind = KW_Random then mkint(d, k_random)
+        else if k.kind = KW_Trace then mkint(d, k_trace)
+        else if k.kind = KW_Error then mkint(d, k_error)
+        else if k.kind = KW_Dump then mkint(d, k_dump)
+        else if k.kind = KW_Progname then d[0] := k_progname
+        else if k.kind = 7 then d[0] := rt_curprog.evsource      # &eventsource ...
+        else if k.kind = 8 then d[0] := rt_curprog.evcode
+        else if k.kind = 9 then d[0] := rt_curprog.evvalue
+        else if k.kind >= 10 & k.kind <= 14 then rt_window_kw_get(k.kind, d)   # &window, &x ...
+        else mkint(d, 0)
+        return
+    }
+    rt_fatal("deref: bad variable")
+end
+
+procedure .assign(var:*Desc, val:*Desc) : int32
+    local tv:*Tvsubs, v:Desc, str:Desc, n:word, prefix:word, suffix:word, p:*byte, sp:*byte
+    local ns:Desc, tt:*Tvtbl, k:*Tvkywd, s:Desc, i:word, q:word, t:word, dst:*Desc
+    if iand(var.dw, F_Nqual + F_Var) ~= F_Nqual + F_Var then rt_error(111, var)
+    if iand(var.dw, F_Typecode) = 0 then {
+        dst := var.v
+        dst[0] := val
+        return S_Ret
+    }
+    t := dtype(var)
+    if t = T_Tvsubs then {
+        tv := var.v
+        if rt_cnv_str(val, v) = 0 then rt_error(103, val)
+        deref(tv.var, str)
+        if isqual(str) = 0 & rt_cnv_str(str, str) = 0 then rt_error(103, str)
+        if tv.pos + tv.len - 1 > str.dw then rt_error(205, &null)
+        n := str.dw - tv.len + v.dw
+        prefix := tv.pos - 1
+        suffix := str.dw - prefix - tv.len
+        p := rt_strbuf(n)
+        sp := str.v
+        if prefix > 0 then memcpy(p, sp, prefix)
+        if v.dw > 0 then memcpy(p + prefix, v.v, v.dw)
+        if suffix > 0 then memcpy(p + prefix + v.dw, sp + prefix + tv.len, suffix)
+        mkstrd(ns, p, n)
+        if assign(tv.var, ns) ~= S_Ret then return S_Fail
+        tv.len := v.dw
+        return S_Ret
+    }
+    if t = T_Tvtbl then {
+        tt := var.v
+        if tt.t.title = T_File then return rt_dbm_store(tt.t, tt.key, val)
+        table_insert(tt.t, tt.key, val)
+        return S_Ret
+    }
+    if t = T_Tvkywd then {
+        k := var.v
+        if k.kind = KW_Subject then {
+            if rt_cnv_str(val, s) = 0 then rt_error(103, val)
+            k_subject := s
+            k_pos := 1
+        } else if k.kind = KW_Pos then {
+            if rt_cnv_int(val, addr(i)) = 0 then rt_error(101, val)
+            q := cvpos(i, k_subject.dw)
+            if q = 0 then return S_Fail
+            k_pos := q
+        } else if k.kind = (KW_Random | KW_Trace | KW_Error | KW_Dump) then {
+            if rt_cnv_int(val, addr(i)) = 0 then rt_error(101, val)
+            if k.kind = KW_Random then k_random := i
+            else if k.kind = KW_Trace then k_trace := i
+            else if k.kind = KW_Error then k_error := i
+            else k_dump := i
+        } else if k.kind = KW_Progname then {
+            if rt_cnv_str(val, s) = 0 then rt_error(103, val)
+            k_progname := s
+        } else if k.kind = 7 then {
+            deref(val, s)
+            rt_curprog.evsource := s
+        } else if k.kind = 8 then deref(val, rt_curprog.evcode)
+        else if k.kind = 9 then deref(val, rt_curprog.evvalue)
+        else if k.kind >= 10 & k.kind <= 14 then {
+            deref(val, s)
+            return rt_window_kw_set(k.kind, s)
+        }
+        return S_Ret
+    }
+    rt_fatal("assign: bad variable")
+end
+
+#---------------------------------------------------------------------------
+# Conversion.
+#---------------------------------------------------------------------------
+
+# a number from the NUL-terminated string p (no surrounding spaces)
+procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
+    local neg:int32, r:*byte, base:word, q:*byte, v:uword, big:int32, dv:word, c:word
+    local digits:word, d:double, isnum:int32
+    neg := 0
+    if p[0] = (43 | 45) then {                 # + -
+        if p[0] = 45 then neg := 1
+        p +:= 1
+    }
+    if p[0] = 0 then return 0
+    # a radix literal: base r digits
+    r := &null
+    q := p
+    while q[0] ~= 0 do {
+        if q[0] = (114 | 82) then {             # r R
+            r := q
+            break
+        }
+        q +:= 1
+    }
+    if \r then {
+        base := 0
+        q := p
+        while q < r do {
+            if isdigit(q[0]) = 0 then return 0
+            base := base * 10 + q[0] - 48
+            if base > 36 then return 0
+            q +:= 1
+        }
+        if q = p | base < 2 | r[1] = 0 then return 0
+        v := 0
+        big := 0
+        q := r + 1
+        while q[0] ~= 0 do {
+            c := q[0]
+            if isdigit(c) ~= 0 then dv := c - 48
+            else if isalpha(c) ~= 0 then dv := ior(c, 32) - 97 + 10
+            else return 0
+            if dv >= base then return 0
+            if unsigned_gt(v, unsigned_div(INT64_MAX - dv, base)) then big := 1
+            else v := v * base + dv
+            q +:= 1
+        }
+        if big ~= 0 then return big_parse(r + 1, base, neg, out)
+        if neg ~= 0 then mkint(out, -v) else mkint(out, v)
+        return 1
+    }
+    # an integer?
+    isnum := 1
+    q := p
+    while q[0] ~= 0 do {
+        if isdigit(q[0]) = 0 then {
+            isnum := 0
+            break
+        }
+        q +:= 1
+    }
+    if isnum ~= 0 then {
+        __errno_location()[0] := 0
+        v := strtoull(p, &null, 10)
+        if __errno_location()[0] = 0 & unsigned_le(v, INT64_MAX) then {
+            if neg ~= 0 then mkint(out, -v) else mkint(out, v)
+            return 1
+        }
+        return big_parse(p, 10, neg, out)        # a large integer
+    }
+    # a real: digits [. digits] [e [+-] digits], at least one digit
+    q := p
+    digits := 0
+    while isdigit(q[0]) ~= 0 do {
+        q +:= 1
+        digits +:= 1
+    }
+    if q[0] = 46 then {                        # .
+        q +:= 1
+        while isdigit(q[0]) ~= 0 do {
+            q +:= 1
+            digits +:= 1
+        }
+    }
+    if digits = 0 then return 0
+    if q[0] = (101 | 69) then {                # e E
+        q +:= 1
+        if q[0] = (43 | 45) then q +:= 1
+        if isdigit(q[0]) = 0 then return 0
+        while isdigit(q[0]) ~= 0 do q +:= 1
+    }
+    if q[0] ~= 0 then return 0
+    d := strtod(p, &null)
+    if d - d ~= 0.0 then return 0              # infinite
+    if neg ~= 0 then mkreal(out, -d) else mkreal(out, d)
+    return 1
+end
+
+procedure .parse_num(s:*byte, n:word, out:*Desc) : int32
+    local sbuf:[512]byte, buf:*byte, heap:*byte, ok:int32
+    while n > 0 & isspace(s[0]) ~= 0 do {
+        s +:= 1
+        n -:= 1
+    }
+    while n > 0 & isspace(s[n - 1]) ~= 0 do n -:= 1
+    if n <= 0 then return 0
+    heap := &null
+    buf := sbuf
+    if n >= 512 then {
+        heap := malloc(n + 1)
+        if /heap then return 0
+        buf := heap
+    }
+    memcpy(buf, s, n)
+    buf[n] := 0
+    ok := parse_num_cstr(buf, out)
+    if \heap then free(heap)
+    return ok
+end
+
+procedure .cnv_num(d:*Desc, out:*Desc) : int32
+    local s:Desc
+    if d.dw = (D_Integer | D_Real | D_Lrgint) then {
+        out[0] := d
+        return 1
+    }
+    if isqual(d) ~= 0 then return parse_num(d.v, d.dw, out)
+    if dtype(d) = T_Cset then {
+        rt_cnv_str(d, s)
+        return parse_num(s.v, s.dw, out)
+    }
+    return 0
+end
+
+procedure .rt_cnv_int(d:*Desc, out:*word) : int32
+    local n:Desc, r:double
+    if d.dw = D_Integer then {
+        out[0] := d.v
+        return 1
+    }
+    if cnv_num(d, n) = 0 then return 0
+    if n.dw = D_Integer then {
+        out[0] := n.v
+        return 1
+    }
+    if n.dw = D_Lrgint then return 0
+    r := dval(n)
+    if r >= 9.2233720368547758e18 | r <= -9.2233720368547758e18 | r ~= r then return 0
+    out[0] := r
+    return 1
+end
+
+procedure .rt_cnv_real(d:*Desc, out:*double) : int32
+    local n:Desc
+    if d.dw = D_Real then {
+        out[0] := dval(d)
+        return 1
+    }
+    if cnv_num(d, n) = 0 then return 0
+    out[0] := dval(n)
+    return 1
+end
+
+# a real as Icon writes it: "%.10g" (Unicon: "%.16g"), with a leading 0
+# before a bare point and a trailing ".0" on a whole number
+procedure .rtos(r:double, buf:*byte)
+    local s:*byte, n:word, i:word, hasdot:int32
+    s := buf + 1
+    # [dialect] digits of a real: Icon 9.5 10, Unicon as probed (16)
+    if icn_compat ~= 0 then snprintf(s, 60, "%.*g", dl_real_digits, r + 0.0)
+    else snprintf(s, 60, "%.10g", r + 0.0)
+    if s[0] = 46 then {                       # .5 -> 0.5
+        s -:= 1
+        s[0] := 48
+    } else if s[0] = 45 & s[1] = 46 then {      # -.5 -> -0.5
+        n := strlen(s)
+        memmove(s + 1, s, n + 1)
+        s[0] := 45
+        s[1] := 48
+    }
+    n := strlen(s)
+    hasdot := 0
+    every i := 0 to n - 1 do
+        if s[i] = (46 | 101 | 69 | 110 | 105) then hasdot := 1     # . e E n(an) i(nf)
+    if hasdot = 0 then {
+        s[n] := 46
+        s[n + 1] := 48
+        s[n + 2] := 0
+        n +:= 2
+    }
+    if s[n - 1] = 46 then {
+        s[n] := 48
+        s[n + 1] := 0
+    }
+    if s ~= buf then memmove(buf, s, strlen(s) + 1)
+end
+
+procedure .rt_cnv_str(d:*Desc, out:*Desc) : int32
+    local buf:[64]byte, tmp:[256]byte, n:word, t:word, c:*Cset, i:word
+    if isqual(d) ~= 0 then {
+        out[0] := d
+        return 1
+    }
+    t := dtype(d)
+    if t = T_Integer then {
+        n := snprintf(buf, 64, "%lld", d.v)
+        out[0] := rt_strdup(buf, n)
+        return 1
+    }
+    if t = T_Lrgint then {
+        out[0] := big_tostr(d)
+        return 1
+    }
+    if t = T_Real then {
+        rtos(dval(d), buf)
+        out[0] := rt_strdup(buf, strlen(buf))
+        return 1
+    }
+    if t = T_Cset then {
+        c := d.v
+        n := 0
+        every i := 0 to 255 do
+            if iand(shift_right(c.bits[shift_right(i, 6)], iand(i, 63)), 1) ~= 0 then {
+                tmp[n] := i
+                n +:= 1
+            }
+        out[0] := rt_strdup(tmp, n)
+        return 1
+    }
+    return 0
+end
+
+#---------------------------------------------------------------------------
+# Csets.
+#---------------------------------------------------------------------------
+
+procedure .cset_new() : *Cset
+    local c:*Cset
+    c := rt_alloc_atomic(sizeof(Cset))
+    memset(c, 0, sizeof(Cset))
+    c.title := T_Cset
+    c.size := -1
+    return c
+end
+
+procedure .cset_size(c:*Cset) : word
+    local n:word, i:word
+    if c.size < 0 then {
+        n := 0
+        every i := 0 to 3 do n +:= popcount(c.bits[i])
+        c.size := n
+    }
+    return c.size
+end
+
+procedure .cnv_cset(d:*Desc, out:**Cset) : int32
+    local s:Desc, c:*Cset, i:word, ch:word, sp:*byte
+    if isqual(d) = 0 & dtype(d) = T_Cset then {
+        out[0] := d.v
+        return 1
+    }
+    if rt_cnv_str(d, s) = 0 then return 0
+    c := cset_new()
+    sp := s.v
+    every i := 0 to s.dw - 1 do {
+        ch := sp[i]
+        c.bits[shift_right(ch, 6)] := ior(c.bits[shift_right(ch, 6)], shift_left(1, iand(ch, 63)))
+    }
+    out[0] := c
+    return 1
+end
+
+procedure .get_int(d:*Desc) : word
+    local i:word
+    if rt_cnv_int(d, addr(i)) = 0 then rt_error(101, d)
+    return i
+end
+
+procedure .get_str(d:*Desc) : Desc
+    local s:Desc
+    if rt_cnv_str(d, s) = 0 then rt_error(103, d)
+    return s
+end
+
+procedure .get_cset(d:*Desc) : *Cset
+    local c:*Cset
+    if cnv_cset(d, addr(c)) = 0 then rt_error(104, d)
+    return c
+end
+
+# an Icon position as a position in [1, len+1]; 0 on failure
+procedure .cvpos(pos:word, len:word) : word
+    if pos <= 0 then {
+        if pos + len < 0 then return 0
+        return pos + len + 1
+    }
+    if pos > len + 1 then return 0
+    return pos
+end
+
+#---------------------------------------------------------------------------
+# Comparison and hashing.
+#---------------------------------------------------------------------------
+
+procedure .lexcmp(a:*Desc, b:*Desc) : int32
+    local la:word, lb:word, n:word, c:word
+    la := a.dw
+    lb := b.dw
+    n := la
+    if lb < n then n := lb
+    if n > 0 then {
+        c := memcmp(a.v, b.v, n)
+        if c < 0 then return -1
+        if c > 0 then return 1
+    }
+    if la < lb then return -1
+    if la > lb then return 1
+    return 0
+end
+
+procedure .equiv(a:*Desc, b:*Desc) : int32
+    local t:word, ca:*Cset, cb:*Cset
+    if isqual(a) ~= 0 & isqual(b) ~= 0 then {
+        if a.dw ~= b.dw then return 0
+        if a.dw = 0 | memcmp(a.v, b.v, a.dw) = 0 then return 1
+        return 0
+    }
+    if a.dw ~= b.dw then return 0
+    t := dtype(a)
+    if t = T_Null then return 1
+    if t = T_Lrgint then {
+        if big_cmp(a, b) = 0 then return 1
+        return 0
+    }
+    if t = T_Real then {
+        if dval(a) = dval(b) then return 1
+        return 0
+    }
+    if t = T_Cset then {
+        ca := a.v
+        cb := b.v
+        if memcmp(ca.bits, cb.bits, 32) = 0 then return 1
+        return 0
+    }
+    if a.v = b.v then return 1              # integers and pointers
+    return 0
+end
+
+procedure .hashdesc(d:*Desc) : uword
+    local h:uword, i:word, p:*byte, r:double, c:*Cset, t:word
+    h := 1469598103934665603
+    if isqual(d) ~= 0 then {
+        p := d.v
+        every i := 0 to d.dw - 1 do {
+            h := ixor(h, p[i])
+            h := h * 1099511628211
+        }
+        return h
+    }
+    t := dtype(d)
+    if t = T_Null then return 0
+    if t = T_Integer then return d.v * 16r9E3779B97F4A7C15
+    if t = T_Lrgint then return big_hash(d)
+    if t = T_Real then {
+        r := dval(d)
+        if r = 0.0 then r := 0.0               # -0.0 hashes as 0.0
+        return real_bits(r) * 16r9E3779B97F4A7C15
+    }
+    if t = T_Cset then {
+        c := d.v
+        every i := 0 to 3 do {
+            h := ixor(h, c.bits[i])
+            h := h * 1099511628211
+        }
+        return h
+    }
+    return shift_right(d.v, 4) * 16r9E3779B97F4A7C15
+end
+
+# the sort order of types
+procedure .order(d:*Desc) : word
+    local t:word
+    if isqual(d) ~= 0 then return 3
+    t := dtype(d)
+    if t = T_Null then return 0
+    if t = (T_Integer | T_Lrgint) then return 1
+    if t = T_Real then return 2
+    if t = T_Cset then return 4
+    if t = T_File then return 5
+    if t = T_Coexpr then return 6
+    if t = T_Proc then return 7
+    if t = T_List then return 8
+    if t = T_Set then return 9
+    if t = T_Table then return 10
+    if t = T_Record then return 11
+    if t = T_External then return 12
+    return 13
+end
+
+procedure .blockid(d:*Desc) : word
+    local t:word, l:*List, tb:*Table, r:*Record, c:*CoExpr
+    t := dtype(d)
+    if t = T_List then return (l := d.v).id
+    if t = (T_Set | T_Table) then return (tb := d.v).id
+    if t = T_Record then return (r := d.v).id
+    if t = T_Coexpr then return (c := d.v).id
+    return 0
+end
+
+procedure .sign(c:word) : int32
+    if c < 0 then return -1
+    if c > 0 then return 1
+    return 0
+end
+
+# an integer (small or large) as a real, for comparisons
+procedure .numval(d:*Desc) : double
+    if d.dw = D_Lrgint then return big_to_real(d)
+    return d.v
+end
+
+procedure .anycmp(a:*Desc, b:*Desc) : int32
+    local oa:word, ob:word, sa:Desc, sb:Desc, x:double, y:double, fa:*File, fb:*File
+    local pa:*Proc, pb:*Proc, ra:*Record, rb:*Record, c:word
+    oa := order(a)
+    ob := order(b)
+    if icn_compat ~= 0 & dl_sort_numeric ~= 0 & oa = (1 | 2) & ob = (1 | 2) & oa ~= ob then {
+        # [dialect] sorting: Unicon orders integers and reals by value, equal
+        # ones as they were (sort is stable); Icon 9.5 puts every integer
+        # before every real
+        if oa = 1 then { x := numval(a); y := dval(b) } else { x := dval(a); y := numval(b) }
+        if x < y then return -1
+        if x > y then return 1
+        return 0
+    }
+    if oa ~= ob then return sign(oa - ob)
+    if oa = 0 then return 0
+    if oa = 1 then {
+        if a.dw = D_Lrgint | b.dw = D_Lrgint then return big_cmp(a, b)
+        if a.v < b.v then return -1
+        if a.v > b.v then return 1
+        return 0
+    }
+    if oa = 2 then {
+        x := dval(a)
+        y := dval(b)
+        if x < y then return -1
+        if x > y then return 1
+        return 0
+    }
+    if oa = 3 then return lexcmp(a, b)
+    if oa = 4 then {
+        rt_cnv_str(a, sa)
+        rt_cnv_str(b, sb)
+        return lexcmp(sa, sb)
+    }
+    if oa = 5 then {
+        fa := a.v
+        fb := b.v
+        return lexcmp(fa.name, fb.name)
+    }
+    if oa = 7 then {
+        pa := a.v
+        pb := b.v
+        return lexcmp(pa.name, pb.name)
+    }
+    if oa = 12 then return sign(rt_ext_cmp(a, b))
+    if oa = 11 then {
+        ra := a.v
+        rb := b.v
+        if ra.rt ~= rb.rt then {
+            c := lexcmp(ra.rt.name, rb.rt.name)
+            if c ~= 0 then return c
+        }
+    }
+    c := blockid(a)
+    if c < blockid(b) then return -1
+    if c > blockid(b) then return 1
+    return 0
+end

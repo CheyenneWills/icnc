@@ -1,0 +1,719 @@
+#
+# rt_main.ticn -- the runtime's globals, run-time errors, &trace output,
+# display()'s images, trapped signals and main(), in typed Icon (see
+# compiler/sysgen.icn).  The error messages are in rt_core.c.
+#
+
+$include "rt_types.ticn"
+
+$define KW_Progname 6
+$define D_Table  16rB00000000000000C
+$define D_Coexpr 16rB000000000000012
+$define StringLimit 16
+$define ListLimit 6
+
+external stdout : *byte
+external stderr : *byte
+external fflush(*byte) : int32
+external fprintf(*byte, *byte, ...) : int32
+external fputs(*byte, *byte) : int32
+external fputc(int32, *byte) : int32
+external fwrite(*byte, uword, uword, *byte) : uword
+external exit(int32) : noreturn
+external rt_signame(int32) : *byte
+external rt_image(*Desc) : Desc
+external rt_callproc(*Desc, int32, *Desc, *Desc) : int32
+external rt_invoke(*Frame, *Desc, int32, *Desc, *Desc, int32) : *Frame
+external rt_outstr(*byte, *Desc)
+external rt_gc_init()
+external rt_init_big()
+external rt_init_data()
+external rt_flush_all()
+external rt_gc_pending : int32
+external icnp_globals : [0]GlobalEntry      # the program's tables (icnc)
+external icnp_nglobals : int32
+external icnp_statics : [0]*Desc
+external icnp_nstatics : int32
+external icnp_compat : int32
+external icnp_errconv : int32
+external icnp_proc_main : Proc
+external malloc(uword) : *byte
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external isvar(*Desc) : int32
+
+# the run-time error messages: Icon 9.5's (public domain), and messages
+# for the errors in Unicon's numbering that this runtime raises
+record .ErrEnt(n:word, msg:*byte)
+const errtab:[]ErrEnt
+    101, "integer expected or out of range"
+    102, "numeric expected"
+    103, "string expected"
+    104, "cset expected"
+    105, "file expected"
+    106, "procedure or integer expected"
+    107, "record expected"
+    108, "list expected"
+    109, "string or file expected"
+    110, "string or list expected"
+    111, "variable expected"
+    112, "invalid type to size operation"
+    113, "invalid type to random operation"
+    114, "invalid type to subscript operation"
+    115, "structure expected"
+    116, "invalid type to element generator"
+    117, "missing main procedure"
+    118, "co-expression expected"
+    119, "set expected"
+    120, "two csets or two sets expected"
+    121, "function not supported"
+    122, "set or table expected"
+    123, "invalid type"
+    124, "table expected"
+    125, "list, record, or set expected"
+    126, "list or record expected"
+    127, "pattern expected"
+    131, "class name expected"
+    140, "window expected"
+    141, "program terminated by window manager"
+    142, "attempt to read/write on closed window"
+    143, "malformed event queue"
+    144, "window system error"
+    145, "bad window attribute"
+    146, "incorrect number of arguments to drawing function"
+    147, "window attribute cannot be read or written as requested"
+    160, "no variable by that name"
+    163, "invalid method reference in an unevaluated expression"
+    170, "string or integer expected"
+    171, "UDP socket expected"
+    172, "a signal handler must take one argument"
+    174, "operation not valid for this file"
+    180, "mutex expected"
+    181, "condition variable expected"
+    186, "mutex not held by this thread"
+    190, "dbm database expected"
+    201, "division by zero"
+    202, "remaindering by zero"
+    203, "integer overflow"
+    204, "real overflow, underflow, or division by zero"
+    205, "invalid value"
+    206, "negative first argument to real exponentiation"
+    207, "invalid field name"
+    208, "second and third arguments to map of unequal length"
+    209, "invalid second argument to open"
+    210, "non-ascending arguments to detab/entab"
+    211, "by value equal to zero"
+    212, "attempt to read file not open for reading"
+    213, "attempt to write file not open for writing"
+    214, "input/output error"
+    215, "attempt to refresh &main"
+    216, "external function not found"
+    301, "evaluation stack overflow"
+    302, "memory violation"
+    303, "inadequate space for evaluation stack"
+    304, "inadequate space in qualifier list"
+    305, "inadequate space for static allocation"
+    306, "inadequate space in string region"
+    307, "inadequate space in block region"
+    308, "system stack overflow in co-expression"
+    402, "program not compiled with debugging option"
+    500, "program malfunction"
+    600, "vidget usage error"
+    1040, "socket failure"
+    1042, "fdup() of a closed file"
+    1043, "unknown signal"
+    1044, "flock() or fcntl() operation not valid"
+    1045, "bad mode string"
+    1046, "bad umask permission string"
+    1047, "unknown protocol"
+    1048, "unbuffered read or select() on a buffered file"
+    1100, "SQL database expected"
+    1201, "bad URI"
+    1208, "messaging file expected"
+    1213, "POP connection expected"
+    0, &null
+end
+
+# the running program's tables: the main program's, or one loaded by
+# load() while its code runs (rt_setprog)
+global icn_globals:*GlobalEntry, icn_nglobals:int32, icn_statics:**Desc, icn_nstatics:int32
+global icn_compat:int32, icn_errconv:int32
+global rt_curprog:*Prog, rt_progs:*Prog     # the running program; all of them
+global rt_evon:int32                        # the running program is being monitored
+
+# the runtime's globals (rt.h)
+const nulldesc:Desc
+    D_Null
+end
+global emptystr:Desc
+global k_subject:Desc, k_progname:Desc, k_random:word
+data k_pos:word
+    1
+end
+global k_trace:word, k_error:word, k_dump:word, k_level:word
+global k_input:Desc, k_output:Desc, k_errout:Desc
+global k_current:*CoExpr, k_main:*CoExpr, rt_curframe:*Frame
+global serial_list:word, serial_set:word, serial_table:word, serial_coexpr:word, serial_record:word
+global rt_errbuf:[5]*byte              # compiled code's setjmp buffer (&error)
+global rt_errnum:int32, rt_errval:Desc, rt_haserrval:int32
+global rt_sigpending:uword, rt_sighandlers:[65]Desc
+global top:Frame, topres:[2]Desc       # the frame main() returns to
+
+private hostprog, showline, showlevel, outimage1, printimage, tracing, kwname, top_step
+
+#---------------------------------------------------------------------------
+# Strings.
+#---------------------------------------------------------------------------
+
+procedure .rt_strbuf(n:word) : *byte
+    return rt_alloc_atomic(n + 1)
+end
+
+procedure .rt_strdup(s:*byte, n:word) : Desc
+    local p:*byte, d:Desc
+    p := rt_strbuf(n)
+    if n > 0 then memcpy(p, s, n)
+    mkstr(d, p, n)
+    return d
+end
+
+#---------------------------------------------------------------------------
+# Errors.
+#---------------------------------------------------------------------------
+
+procedure .rt_errmsg(n:int32) : *byte
+    local i:word
+    # [dialect] the text of error 120
+    if n = 120 & icn_compat ~= 0 then return "two csets, two sets, or two tables expected"   # -U: as Unicon (&errortext)
+    i := 0
+    while \errtab[i].msg do {
+        if errtab[i].n = n then return errtab[i].msg
+        i +:= 1
+    }
+    return "unknown error"
+end
+
+procedure .filename(p:*Proc) : *byte
+    if \p.file then return p.file
+    return "?"
+end
+
+procedure .traceback()
+    local chain:[64]*Frame, n:word, f:*Frame, i:word, p:*Proc, np:word, j:word, im:Desc
+    fprintf(stderr, "Traceback:\n")
+    n := 0
+    f := rt_curframe
+    while \f & \f.proc & n < 64 do {
+        chain[n] := f
+        n +:= 1
+        f := f.caller
+    }
+    i := n - 1
+    while i >= 0 do {
+        f := chain[i]
+        p := f.proc
+        fprintf(stderr, "   ")
+        rt_outstr(stderr, p.name)
+        fprintf(stderr, "(")
+        np := p.nparam
+        if np < 0 then np := -np
+        every j := 0 to np - 1 do {
+            im := rt_image(f.slots[j])
+            if j > 0 then fprintf(stderr, ",")
+            rt_outstr(stderr, im)
+        }
+        fprintf(stderr, ")")
+        if i < n - 1 then
+            fprintf(stderr, " from line %d in %s", chain[i + 1].line, filename(chain[i + 1].proc))
+        fprintf(stderr, "\n")
+        i -:= 1
+    }
+end
+
+procedure .rt_error(n:int32, offending:*Desc)
+    local f:*Frame, im:Desc, ofile:*File
+    if icn_errconv ~= 0 & k_error ~= 0 & (n < 300 | n >= 1000) then {
+        # convert the error to failure of the current operation
+        k_error -:= 1
+        rt_errnum := n
+        rt_haserrval := 0
+        if \offending then {
+            rt_haserrval := 1
+            rt_errval := offending
+        }
+        sjlj_longjmp(rt_errbuf)
+    }
+    fflush(stdout)
+    if \(ofile := k_output.v) then fflush(ofile.fp)
+    fprintf(stderr, "\nRun-time error %d\n", n)
+    f := rt_curframe
+    if \f & \f.proc then fprintf(stderr, "File %s; Line %d\n", filename(f.proc), f.line)
+    fprintf(stderr, "%s\n", rt_errmsg(n))
+    if \offending then {
+        im := rt_image(offending)
+        fprintf(stderr, "offending value: ")
+        rt_outstr(stderr, im)
+        fprintf(stderr, "\n")
+    }
+    traceback()
+    exit(1)
+end
+
+procedure .rt_fatal(msg:*byte)
+    fflush(stdout)
+    fprintf(stderr, "\nfatal runtime error: %s\n", msg)
+    exit(1)
+end
+
+#---------------------------------------------------------------------------
+# &trace output, in the format of Icon's interpreter.
+#---------------------------------------------------------------------------
+
+procedure .showline(f:*Frame)
+    local file:*byte, line:word, n:word
+    file := ""
+    line := 0
+    if \f then {
+        line := f.line
+        if \f.proc & \f.proc.file then file := f.proc.file
+    }
+    n := strlen(file)
+    while n > 13 do {
+        file +:= 1
+        n -:= 1
+    }
+    if line > 0 then fprintf(stderr, "%-13s: %4d  ", file, line)
+    else fprintf(stderr, "             :       ")
+end
+
+procedure .showlevel(n:word)
+    while n > 0 do {
+        fputs("| ", stderr)
+        n -:= 1
+    }
+end
+
+procedure .kwname(k:word) : *byte
+    if k = 0 then return "&subject"
+    if k = 1 then return "&pos"
+    if k = 2 then return "&random"
+    if k = 3 then return "&trace"
+    if k = 4 then return "&error"
+    if k = 5 then return "&dump"
+    if k = 7 then return "&eventsource"
+    if k = 8 then return "&eventcode"
+    if k = 9 then return "&eventvalue"
+    if k = 10 then return "&window"
+    if k = 11 then return "&x"
+    if k = 12 then return "&y"
+    if k = 13 then return "&row"
+    if k = 14 then return "&col"
+    return "&progname"
+end
+
+# an image for trace messages: strings and csets are limited to 16 chars
+procedure .outimage1(d:*Desc, depth:word)
+    local v:Desc, tv:*Tvsubs, base:Desc, k:*Tvkywd, l:*List, i:word, t:Desc, im:Desc
+    if isvar(d) ~= 0 & iand(d.dw, F_Typecode) ~= 0 & dtype(d) = T_Tvsubs then {
+        tv := d.v
+        if isvar(tv.var) ~= 0 & iand(tv.var.dw, F_Typecode) ~= 0 & dtype(tv.var) = T_Tvkywd then
+            fputs("&subject", stderr)
+        else {
+            deref(tv.var, base)
+            outimage1(base, depth + 1)
+        }
+        if tv.len = 1 then fprintf(stderr, "[%lld]", tv.pos)
+        else fprintf(stderr, "[%lld+:%lld]", tv.pos, tv.len)
+        fputs(" = ", stderr)
+        deref(d, v)
+        outimage1(v, depth + 1)
+        return
+    }
+    if isvar(d) ~= 0 then {
+        if iand(d.dw, F_Typecode) ~= 0 then {
+            if dtype(d) = T_Tvkywd then {
+                k := d.v
+                fprintf(stderr, "%s = ", kwname(k.kind))
+                deref(d, v)
+                outimage1(v, 0)
+                return
+            }
+        } else {
+            fputs("(variable = ", stderr)
+            deref(d, v)
+            outimage1(v, 0)
+            fputc(41, stderr)
+            return
+        }
+    }
+    deref(d, v)
+    if isqual(v) = 0 & dtype(v) = T_List & depth = 0 then {
+        l := v.v
+        fprintf(stderr, "list_%lld = [", l.id)
+        every i := 1 to l.size do {
+            if i > 1 then fputc(44, stderr)
+            outimage1(list_elem(l, i), depth + 1)
+        }
+        fputc(93, stderr)
+        return
+    }
+    if isqual(v) ~= 0 & v.dw > 16 then {
+        mkstr(t, v.v, 16)
+        im := rt_image(t)
+        fwrite(im.v, 1, im.dw - 1, stderr)
+        fputs("...\"", stderr)
+        return
+    }
+    im := rt_image(v)
+    rt_outstr(stderr, im)
+end
+
+procedure .tracing() : int32
+    if k_trace = 0 then return 0
+    k_trace -:= 1
+    fflush(stdout)
+    return 1
+end
+
+procedure .rt_trace_call(caller:*Frame, nf:*Frame)
+    local np:word, i:word
+    if tracing() = 0 then return
+    showline(caller)
+    showlevel(k_level)
+    rt_outstr(stderr, nf.proc.name)
+    fputc(40, stderr)
+    np := nf.proc.nparam
+    if np < 0 then np := -np
+    every i := 0 to np - 1 do {
+        if i > 0 then fputc(44, stderr)
+        outimage1(nf.slots[i], 0)
+    }
+    fputs(")\n", stderr)
+    fflush(stderr)
+end
+
+procedure .rt_trace_exit(f:*Frame, what:*byte, val:*Desc)
+    if tracing() = 0 then return
+    showline(f)
+    showlevel(k_level)
+    rt_outstr(stderr, f.proc.name)
+    fputs(what, stderr)
+    if \val then outimage1(val, 0)
+    fputc(10, stderr)
+    fflush(stderr)
+end
+
+procedure .rt_trace_resume(caller:*Frame, nf:*Frame)
+    if tracing() = 0 then return
+    showline(caller)
+    showlevel(k_level)
+    rt_outstr(stderr, nf.proc.name)
+    fputs(" resumed\n", stderr)
+    fflush(stderr)
+end
+
+# how: 0 activation, 1 return, 2 failure
+procedure .rt_cotrace(f:*Frame, src:*CoExpr, dst:*CoExpr, how:int32, val:*Desc)
+    if tracing() = 0 then return
+    showline(f)
+    showlevel(k_level)
+    rt_outstr(stderr, f.proc.name)
+    fprintf(stderr, "; co-expression_%lld ", src.id)
+    if how = 0 then {
+        fputs(": ", stderr)
+        outimage1(val, 0)
+        fputs(" @ ", stderr)
+    } else if how = 1 then {
+        fputs("returned ", stderr)
+        outimage1(val, 0)
+        fputs(" to ", stderr)
+    } else fputs("failed to ", stderr)
+    fprintf(stderr, "co-expression_%lld\n", dst.id)
+    fflush(stderr)
+end
+
+#---------------------------------------------------------------------------
+# rt_outimage: Icon's outimage (rmisc.r), used by display().  noimage > 0
+# shows non-empty lists and records by size only.
+#---------------------------------------------------------------------------
+
+procedure .printimage(f:*byte, c:word, q:word)
+    if c >= 32 & c < 127 then {
+        if c = (34 | 39) & c = q then {
+            fputc(92, f)
+            fputc(c, f)
+        } else if c = 92 then fputs("\\\\", f)
+        else fputc(c, f)
+        return
+    }
+    if c = 8 then fputs("\\b", f)
+    else if c = 127 then fputs("\\d", f)
+    else if c = 27 then fputs("\\e", f)
+    else if c = 12 then fputs("\\f", f)
+    else if c = 10 then fputs("\\n", f)
+    else if c = 13 then fputs("\\r", f)
+    else if c = 9 then fputs("\\t", f)
+    else if c = 11 then fputs("\\v", f)
+    else fprintf(f, "\\x%02x", iand(c, 255))
+end
+
+procedure .rt_outimage(f:*byte, dp:*Desc, noimage:int32)
+    local n:word, j:word, i:word, p:*byte, im:Desc, c:*Cset, l:*List, size:word, count:word
+    local b:*Lelem, r:*Record, v:Desc, tv:*Tvsubs, base:Desc, q:Desc, tt:*Tvtbl, t:Desc
+    local k:*Tvkywd, pi:*byte
+    if isqual(dp) ~= 0 then {
+        n := dp.dw
+        j := n
+        if j > StringLimit then j := StringLimit
+        fputc(34, f)
+        p := dp.v
+        every i := 0 to j - 1 do printimage(f, p[i], 34)
+        if n > StringLimit then fputs("...", f)
+        fputc(34, f)
+        return
+    }
+    if dtype(dp) = T_Cset & isvar(dp) = 0 then {
+        im := rt_image(dp)
+        pi := im.v
+        if im.dw > 0 & pi[0] = 38 then {
+            rt_outstr(f, im)
+            return
+        }
+        c := dp.v
+        j := StringLimit
+        fputc(39, f)
+        every i := 0 to 255 do
+            if iand(shift_right(c.bits[shift_right(i, 6)], iand(i, 63)), 1) ~= 0 then {
+                if j <= 0 then {
+                    fputs("...", f)
+                    break
+                }
+                j -:= 1
+                printimage(f, i, 39)
+            }
+        fputc(39, f)
+        return
+    }
+    if dtype(dp) = T_List & isvar(dp) = 0 then {
+        l := dp.v
+        size := l.size
+        if noimage > 0 & size > 0 then {
+            fprintf(f, "list_%lld(%lld)", l.id, size)
+            return
+        }
+        fprintf(f, "list_%lld = [", l.id)
+        count := 1
+        b := l.head
+        while \b & size > 0 do {
+            every i := 0 to b.nused - 1 do {
+                if count <= ListLimit / 2 | count > size - ListLimit / 2 then {
+                    rt_outimage(f, b.slots[(b.first + i) % b.nslots], noimage + 1)
+                    if count < size then fputc(44, f)
+                } else if count = ListLimit / 2 + 1 then fputs("...,", f)
+                count +:= 1
+            }
+            b := b.nxt
+        }
+        fputc(93, f)
+        return
+    }
+    if dtype(dp) = T_Record & isvar(dp) = 0 then {
+        r := dp.v
+        fputs("record ", f)
+        rt_outstr(f, r.rt.name)
+        fprintf(f, "_%lld", r.id)
+        j := r.rt.nfields
+        if j <= 0 then fputs("()", f)
+        else if noimage > 0 then fprintf(f, "(%lld)", j)
+        else {
+            fputc(40, f)
+            every i := 0 to j - 1 do {
+                if i > 0 then fputc(44, f)
+                rt_outimage(f, r.fields[i], noimage + 1)
+            }
+            fputc(41, f)
+        }
+        return
+    }
+    if isvar(dp) ~= 0 then {
+        if iand(dp.dw, F_Typecode) ~= 0 then {
+            if dtype(dp) = T_Tvsubs then {
+                tv := dp.v
+                if isvar(tv.var) ~= 0 & iand(tv.var.dw, F_Typecode) ~= 0 & dtype(tv.var) = T_Tvkywd then
+                    fputs("&subject", f)
+                else {
+                    deref(tv.var, base)
+                    rt_outimage(f, base, noimage)
+                }
+                if tv.len = 1 then fprintf(f, "[%lld]", tv.pos)
+                else fprintf(f, "[%lld+:%lld]", tv.pos, tv.len)
+                deref(tv.var, base)
+                if isqual(base) ~= 0 & tv.pos + tv.len - 1 <= base.dw then {
+                    p := base.v
+                    mkstr(q, p + tv.pos - 1, tv.len)
+                    fputs(" = ", f)
+                    rt_outimage(f, q, noimage)
+                }
+                return
+            }
+            if dtype(dp) = T_Tvtbl then {
+                tt := dp.v
+                mkptr(t, D_Table, tt.t)
+                rt_outimage(f, t, noimage)
+                fputc(91, f)
+                rt_outimage(f, tt.key, noimage)
+                fputc(93, f)
+                return
+            }
+            if dtype(dp) = T_Tvkywd then {
+                k := dp.v
+                if k.kind ~= KW_Progname then fprintf(f, "%s = ", kwname(k.kind))
+                deref(dp, v)
+                rt_outimage(f, v, noimage)
+                return
+            }
+        }
+        fputs("(variable = ", f)
+        deref(dp, v)
+        rt_outimage(f, v, noimage)
+        fputc(41, f)
+        return
+    }
+    im := rt_image(dp)
+    rt_outstr(f, im)
+end
+
+#---------------------------------------------------------------------------
+# Signals trapped with trap(): the C handler only records the signal; the
+# next safe point (rt_gc_collect) calls the Icon handler.
+#---------------------------------------------------------------------------
+
+procedure .rt_sigcatch(sig:int32)
+    atomic_or(addr(rt_sigpending), shift_left(1, sig))
+    rt_gc_pending := 1
+end
+
+procedure .rt_dispatch_signals()
+    local m:uword, sig:word, nm:*byte, a:Desc, h:Desc
+    while (m := atomic_xchg(addr(rt_sigpending), 0)) ~= 0 do
+        every sig := 1 to 63 do
+            if iand(m, shift_left(1, sig)) ~= 0 & rt_sighandlers[sig].dw ~= D_Null then {
+                nm := rt_signame(sig)
+                a := rt_strdup(nm, strlen(nm))
+                h := rt_sighandlers[sig]
+                rt_callproc(h, 1, a, &null)
+            }
+end
+
+#---------------------------------------------------------------------------
+# Startup.  One native call runs the program: every transfer is a tail
+# call, and control unwinds back here when it reaches the top frame.
+#---------------------------------------------------------------------------
+
+#---------------------------------------------------------------------------
+# Programs.  The main program, and each one load() loads, has its own
+# tables and keywords; rt_setprog makes one the running program.
+#---------------------------------------------------------------------------
+
+procedure .hostprog()
+    local p:*Prog
+    p := malloc(sizeof(Prog))
+    memset(p, 0, sizeof(Prog))
+    p.globals := icnp_globals
+    p.nglobals := icnp_nglobals
+    p.statics := icnp_statics
+    p.nstatics := icnp_nstatics
+    p.compat := icnp_compat
+    p.errconv := icnp_errconv
+    p.main := icnp_proc_main
+    p.evsource := p.evcode := p.evvalue := p.evmask := p.vmask := nulldesc
+    rt_progs := p
+    icn_globals := p.globals
+    icn_nglobals := p.nglobals
+    icn_statics := p.statics
+    icn_nstatics := p.nstatics
+    icn_compat := p.compat
+    icn_errconv := p.errconv
+    rt_curprog := p
+end
+
+# p becomes the running program: the current one's keywords are saved,
+# p's restored
+procedure .rt_setprog(p:*Prog)
+    local c:*Prog
+    c := rt_curprog
+    if c = p then return
+    c.input := k_input
+    c.output := k_output
+    c.errout := k_errout
+    c.progname := k_progname
+    c.subject := k_subject
+    c.pos := k_pos
+    c.trace := k_trace
+    c.error := k_error
+    c.random := k_random
+    c.dump := k_dump
+    c.kmain := k_main
+    k_input := p.input
+    k_output := p.output
+    k_errout := p.errout
+    k_progname := p.progname
+    k_subject := p.subject
+    k_pos := p.pos
+    k_trace := p.trace
+    k_error := p.error
+    k_random := p.random
+    k_dump := p.dump
+    k_main := p.kmain
+    icn_globals := p.globals
+    icn_nglobals := p.nglobals
+    icn_statics := p.statics
+    icn_nstatics := p.nstatics
+    icn_compat := p.compat
+    icn_errconv := p.errconv
+    rt_curprog := p
+    rt_evon := 0
+    if \p.evcaller then rt_evon := 1
+end
+
+procedure .top_step(f:*Frame)
+end
+
+procedure .main(argc:int32, argv:**byte) : int32
+    local args:*List, i:word, s:Desc, call:[2]Desc, f:*Frame, n:word
+    rt_gc_init()
+    k_progname := rt_strdup(argv[0], strlen(argv[0]))
+    rt_init_big()
+    hostprog()
+    rt_init_data()
+    top.code := top_step
+    top.proc := &null
+    k_main := rt_alloc_block(sizeof(CoExpr))
+    k_main.title := T_Coexpr
+    k_main.id := serial_coexpr +:= 1
+    k_main.size := 1
+    k_level := 0                      # main() makes it 1
+    k_current := k_main
+    k_main.prog := rt_curprog
+    rt_curprog.kmain := k_main
+    # like iconx, the argument list exists only if main takes it
+    call[1] := nulldesc
+    mkptr(call[0], D_Proc, icnp_proc_main)
+    n := 0
+    if icnp_proc_main.nparam ~= 0 then {
+        args := list_new(0, &null)
+        every i := 1 to argc - 1 do {
+            s := rt_strdup(argv[i], strlen(argv[i]))
+            list_put(args, s)
+        }
+        mkptr(call[1], D_List, args)
+        n := 1
+    }
+    f := rt_invoke(top, call, n, topres[0], topres[1], 0)
+    if \f then f.code(f)
+    rt_flush_all()
+    return 0
+end

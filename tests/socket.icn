@@ -1,0 +1,41 @@
+# Unicon sockets: TCP accept/connect, select, reads, UDP send/receive
+procedure main()
+   local port, pid, s, c, L, line, u, m, i
+   port := 20000 + getpid() % 20000
+   if (pid := fork()) = 0 then {
+      s := open(":" || port, "na") | stop("server: accept failed")
+      while line := read(s) do {
+         if line == "quit" then break
+         write(s, "echo: ", line)
+         }
+      close(s)
+      exit(0)
+      }
+   every i := 1 to 50 do {
+      c := open("localhost:" || port, "n") & break
+      delay(50)
+      }
+   \c | stop("connect failed")
+   write(type(c))
+   write(c, "hello")
+   L := select(c, 2000)
+   write(*L, " ready")
+   write(read(c))
+   write(c, "second line")
+   write(read(c))
+   write(c, "quit")
+   write(wait(pid) ? (tab(upto(' ') + 1) & tab(0)))
+   close(c)
+
+   # a read with nothing pending times out
+   L := pipe()
+   write("select timeout: ", *select(L[1], 100))
+   close(L[1]); close(L[2])
+
+   # UDP
+   u := open(":" || (port + 1), "nua") | stop("udp bind failed")
+   send("localhost:" || (port + 1), "datagram")
+   m := receive(u, 2000) | stop("no datagram")
+   write(type(m), " ", m.msg)
+   close(u)
+end

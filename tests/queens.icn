@@ -1,0 +1,28 @@
+global solutions
+procedure main()
+   solutions := 0
+   every q(1, [], 8)
+   write(solutions, " solutions")
+   n := 0
+   every s := queens(6) do { n +:= 1; if n = 1 then write(s) }
+   write(n)
+end
+procedure q(c, cols, n)
+   if c > n then return solutions +:= 1
+   every r := 1 to n do
+      if ok(r, cols) then { put(cols, r); q(c + 1, cols, n); pull(cols) }
+end
+procedure ok(r, cols)
+   every i := 1 to *cols do
+      if cols[i] = r | abs(cols[i] - r) = *cols - i + 1 then fail
+   return
+end
+procedure queens(n)
+   suspend place(1, n, [])
+end
+procedure place(c, n, L)
+   if c > n then return image(L) ? (move(5) & tab(0))
+   every r := 1 to n do {
+      if ok(r, L) then { put(L, r); suspend place(c + 1, n, L); pull(L) }
+   }
+end

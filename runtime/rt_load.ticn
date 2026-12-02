@@ -1,0 +1,328 @@
+#
+# rt_load.ticn -- Unicon's tasks and execution monitoring, in typed Icon
+# (see compiler/sysgen.icn): load(), EvGet(), eventmask(), and the event
+# keywords, after "Programming with Unicon" (Tasks; Execution Monitoring).
+#
+# load(s, L, f1, f2, f3) loads a program compiled with icnc -shared (s,
+# or s.so): a shared object with its own globals, statics and keywords
+# that runs on the loading program's runtime (and heap).  The result is
+# a co-expression whose activation runs main(L); main's result is the
+# activation's result, and later activations fail.  Each co-expression
+# belongs to a program, and transfers between programs switch the
+# running program (rt_setprog, rt_main.ticn).
+#
+# Monitoring: EvGet(mask) runs the program of &eventsource until an event
+# whose code is in mask happens there; &eventcode and &eventvalue then
+# describe it.  Events are reported for procedure calls, returns,
+# failures, suspensions and resumptions, and the program's exit.  An
+# event report is a co-expression switch: the monitored program pauses
+# at the frame it was about to run.
+#
+
+$include "rt_types.ticn"
+
+$define RTLD_NOW 2
+$define FRAME_SLOTS 80          # the offset of Frame.slots (rt_proc.ticn)
+$define E_Pcall  67            # Unicon's event codes (evdefs.icn)
+$define E_Exit   88
+$define E_Psusp  163
+$define E_Presum 164
+$define E_Pret   165
+$define E_Pfail  166
+
+external dlopen(*byte, int32) : *byte
+external dlsym(*byte, *byte) : *byte
+external malloc(uword) : *byte
+external snprintf(*byte, uword, *byte, ...) : int32
+external strchr(*byte, int32) : *byte
+external k_current : *CoExpr
+external k_input : Desc
+external k_output : Desc
+external k_errout : Desc
+external rt_evon : int32
+external rt_progs : *Prog
+external serial_coexpr : word
+external rt_setprog(*Prog)
+external rt_alloc_frame(uword) : *Frame
+external rt_newframe(*Proc) : *Frame
+external call_frame(*Frame, *Frame, *Desc, *Desc, int32) : *Frame
+external rt_coret(*Frame, *Desc, int32) : *Frame
+external rt_cofail(*Frame, int32) : *Frame
+external rt_strdup(*byte, word) : Desc
+external rt_cname(*Desc) : *byte
+external list_new(word, *Desc) : *List
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+external rt_temp_copy(*byte, *byte, int32) : int32
+external unlink(*byte) : int32
+
+# a program already loaded from shared object handle h
+procedure .loaded(h:*byte) : *Prog
+    local p:*Prog
+    p := rt_progs
+    while \p do {
+        if p.handle = h then return p
+        p := p.nxt
+    }
+    return &null
+end
+
+private loaded, task_end, wanted, report, codestr, finished
+
+#---------------------------------------------------------------------------
+# load()
+#---------------------------------------------------------------------------
+
+function .load
+    local name:*byte, path:[1024]byte, h:*byte, P:*Prog, C:*CoExpr, E:*Frame, M:*Frame
+    local mp:*Proc, d:Desc, l:*List, ip:*int32, tpath:[1024]byte
+    name := rt_cname(arg(nargs, argv, 0))
+    # s, or s.so; a name without a slash is in the current directory
+    if /strchr(name, 47) then snprintf(path, 1024, "./%s", name)
+    else snprintf(path, 1024, "%s", name)
+    h := dlopen(path, RTLD_NOW)
+    if /h then {
+        if /strchr(name, 47) then snprintf(path, 1024, "./%s.so", name)
+        else snprintf(path, 1024, "%s.so", name)
+        h := dlopen(path, RTLD_NOW)
+    }
+    if /h | /(mp := dlsym(h, "icnp_proc_main")) then return S_Fail
+    if \loaded(h) then {
+        # loaded before: a fresh copy, for fresh globals
+        if rt_temp_copy(path, tpath, 1024) = 0 then return S_Fail
+        h := dlopen(tpath, RTLD_NOW)
+        unlink(tpath)
+        if /h | /(mp := dlsym(h, "icnp_proc_main")) then return S_Fail
+    }
+    P := malloc(sizeof(Prog))
+    memset(P, 0, sizeof(Prog))
+    P.handle := h
+    P.globals := dlsym(h, "icnp_globals")
+    ip := dlsym(h, "icnp_nglobals")
+    P.nglobals := ip[0]
+    P.statics := dlsym(h, "icnp_statics")
+    ip := dlsym(h, "icnp_nstatics")
+    P.nstatics := ip[0]
+    ip := dlsym(h, "icnp_compat")
+    P.compat := ip[0]
+    ip := dlsym(h, "icnp_errconv")
+    P.errconv := ip[0]
+    P.main := mp
+    P.parent := rt_curprog
+    # &input, &output and &errout: the arguments, or the loader's
+    if nargs > 2 & argv[2].dw ~= D_Null then P.input := argv[2] else P.input := k_input
+    if nargs > 3 & argv[3].dw ~= D_Null then P.output := argv[3] else P.output := k_output
+    if nargs > 4 & argv[4].dw ~= D_Null then P.errout := argv[4] else P.errout := k_errout
+    P.progname := rt_strdup(name, strlen(name))
+    P.pos := 1
+    P.evsource := P.evcode := P.evvalue := P.evmask := P.vmask := nulldesc
+    P.nxt := rt_progs
+    rt_progs := P
+    # its &main: the first frame calls main(L); main's caller is a frame
+    # that makes the result the co-expression's (task_end)
+    C := rt_alloc_block(sizeof(CoExpr))
+    C.title := T_Coexpr
+    C.id := 1                         # the loaded program's first co-expression
+    C.prog := P
+    P.kmain := C
+    E := rt_alloc_frame(FRAME_SLOTS + 2 * sizeof(Desc))
+    memset(E, 0, FRAME_SLOTS)
+    E.code := task_end
+    E.nslots := 2
+    E.efp := -1
+    E.gfp := -1
+    E.scan_saved := -1
+    E.slots[0] := nulldesc
+    E.slots[1] := nulldesc
+    M := rt_newframe(mp)
+    if mp.nparam ~= 0 then {
+        if nargs > 1 & argv[1].dw ~= D_Null then M.slots[0] := argv[1]
+        else {
+            l := list_new(0, &null)
+            mkptr(M.slots[0], D_List, l)
+        }
+    }
+    call_frame(E, M, E.slots[0], E.slots[1], 0)
+    C.cur := M
+    mkptr(res, D_Coexpr, C)
+    return S_Ret
+end
+
+# main has returned (or failed) into this frame
+procedure .task_end(f:*Frame)
+    local C:*CoExpr, P:*Prog, nf:*Frame, v:Desc
+    C := k_current
+    P := C.prog
+    if \P.evcaller then {
+        # monitored: the exit is an event; then EvGet fails
+        if P.exited = 0 & wanted(P, E_Exit, nulldesc) ~= 0 then {
+            P.exited := 1
+            mkint(v, 0)
+            f.sig := S_Fail
+            nf := report(f, E_Exit, v)
+            tail_transfer(nf)
+        }
+        P.exited := 1
+        tail_transfer(finished(f))
+    }
+    if P.exited = 0 & f.sig = S_Ret then {
+        P.exited := 1
+        nf := rt_coret(f, f.slots[0], 0)
+    } else {
+        P.exited := 1
+        nf := rt_cofail(f, 0)
+    }
+    tail_transfer(nf)
+end
+
+#---------------------------------------------------------------------------
+# Events.
+#---------------------------------------------------------------------------
+
+# the event code as a one-character string
+procedure .codestr(code:word) : Desc
+    local b:[1]byte
+    b[0] := code
+    return rt_strdup(b, 1)
+end
+
+# is event code (with value val) to be reported to P's monitor?
+procedure .wanted(P:*Prog, code:word, val:*Desc) : int32
+    local c:*Cset, e:*Telem, k:Desc, vm:Desc
+    if P.evmask.dw = D_Cset then {
+        c := P.evmask.v
+        if iand(shift_right(c.bits[shift_right(code, 6)], iand(code, 63)), 1) = 0 then return 0
+    }
+    # a value mask: the codes it has a set for report only those values
+    if P.vmask.dw = D_Table then {
+        k := codestr(code)
+        e := table_lookup(P.vmask.v, k, hashdesc(k))
+        if \e then {
+            vm := e.val
+            if vm.dw = D_Set & /table_lookup(vm.v, val, hashdesc(val)) then return 0
+        }
+    }
+    return 1
+end
+
+# report an event: the running (monitored) program pauses, to continue
+# in frame next; the monitor continues from its EvGet
+procedure .report(nxt:*Frame, code:word, val:*Desc) : *Frame
+    local P:*Prog, C:*CoExpr, D:*CoExpr, M:*Prog, nf:*Frame
+    P := rt_curprog
+    C := k_current
+    C.cur := nxt
+    P.evcur := C
+    D := P.evcaller
+    P.evcaller := &null
+    M := D.prog
+    M.evcode := codestr(code)
+    M.evvalue := val
+    P.evres[0] := M.evcode
+    rt_setprog(M)
+    k_current := D
+    nf := D.cur
+    nf.sig := S_Ret
+    return nf
+end
+
+# the monitored program has finished: the monitor's EvGet fails
+procedure .finished(f:*Frame) : *Frame
+    local P:*Prog, D:*CoExpr, nf:*Frame
+    P := rt_curprog
+    k_current.cur := f
+    D := P.evcaller
+    P.evcaller := &null
+    rt_setprog(D.prog)
+    k_current := D
+    nf := D.cur
+    nf.sig := S_Fail
+    return nf
+end
+
+# an event point in the runtime (rt_proc.ticn): next is the frame the
+# monitored program runs next; the frame to run now
+procedure .rt_event(nxt:*Frame, code:int32, val:*Desc) : *Frame
+    if rt_evon = 0 | wanted(rt_curprog, code, val) = 0 then return nxt
+    return report(nxt, code, val)
+end
+
+# EvGet(mask, vmask): run &eventsource's program until an event in mask
+# (default: all); fails when that program has finished.  Called from
+# invoke_proc, since it transfers control.
+procedure .rt_evget(f:*Frame, n:int32, args:*Desc, res:*Desc, k:int32) : *Frame
+    local M:*Prog, P:*Prog, T:*CoExpr, src:Desc, C:*CoExpr, nf:*Frame, m:Desc
+    M := rt_curprog
+    src := M.evsource
+    if isqual(src) ~= 0 | dtype(src) ~= T_Coexpr then rt_error(118, src)
+    T := src.v
+    P := T.prog
+    if P = M then rt_error(118, src)
+    if n > 0 & args[0].dw ~= D_Null then {
+        deref(args[0], m)
+        mkptr(P.evmask, D_Cset, get_cset(m))
+    } else P.evmask := nulldesc
+    if n > 1 then deref(args[1], P.vmask)
+    if P.exited ~= 0 & /P.evcur then {
+        f.sig := S_Fail
+        return &null
+    }
+    if P.exited ~= 0 & P.evcur.cur.code = task_end & P.evcur.cur.rp ~= 0 then {
+        f.sig := S_Fail
+        return &null
+    }
+    # pause here; the monitored program continues
+    C := k_current
+    C.cur := f
+    f.rp := k
+    P.evcaller := C
+    P.evres := res
+    rt_setprog(P)
+    rt_evon := 1
+    if /P.evcur then {
+        # the program starts: main's call is the first event
+        P.evcur := T
+        T.size := 1
+        k_current := T
+        mkptr(m, D_Proc, P.main)
+        return rt_event(T.cur, E_Pcall, m)
+    }
+    k_current := P.evcur
+    return k_current.cur
+end
+
+# eventmask(C, mask, vmask): set the event mask of C's program
+function .eventmask
+    local d:Desc, P:*Prog, m:Desc, c:*CoExpr
+    d := arg(nargs, argv, 0)
+    if isqual(d) ~= 0 | dtype(d) ~= T_Coexpr then rt_error(118, d)
+    c := d.v
+    P := c.prog
+    if nargs < 2 then {
+        res[0] := P.evmask
+        return S_Ret
+    }
+    if argv[1].dw = D_Null then P.evmask := nulldesc
+    else mkptr(P.evmask, D_Cset, get_cset(argv[1]))
+    if nargs > 2 then P.vmask := argv[2]
+    res[0] := P.evmask
+    return S_Ret
+end
+
+# &eventsource, &eventcode, &eventvalue (read through rt_keyword)
+procedure .rt_event_keyword(kn:*byte, res:*Desc) : int32
+    if kn[5] = 115 then res[0] := rt_curprog.evsource       # eventsource
+    else if kn[5] = 99 then res[0] := rt_curprog.evcode     # eventcode
+    else res[0] := rt_curprog.evvalue
+    return S_Ret
+end
+
+# EvGet's procedure block: invoke_proc calls rt_evget instead
+function .EvGet
+    return S_Fail
+end

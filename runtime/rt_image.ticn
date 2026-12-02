@@ -1,0 +1,262 @@
+#
+# rt_image.ticn -- image(), the standard csets and files, and runtime
+# initialization, in typed Icon (see compiler/sysgen.icn).
+#
+
+$include "rt_types.ticn"
+
+external rt_window_image(*Desc) : Desc
+
+$define T_Null 0
+$define T_External 19
+$define P_Icon 0
+$define P_Builtin 1
+$define Fs_Read  1
+$define Fs_Write 2
+$define D_File   16rB000000000000005
+
+external stdin : *byte
+external stdout : *byte
+external stderr : *byte
+external fwrite(*byte, uword, uword, *byte) : uword
+external fflush(*byte) : int32
+external snprintf(*byte, uword, *byte, ...) : int32
+external rt_strdup(*byte, word) : Desc
+external big_image(*Desc) : Desc
+external rt_ext_image(*Desc) : Desc
+external pattern_image(*Desc) : Desc
+external rt_start_clock()
+external rt_init_arity()
+external k_input : Desc
+external k_output : Desc
+external k_errout : Desc
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+
+global k_cset:Cset, k_letters:Cset, k_ucase:Cset, k_lcase:Cset, k_digits:Cset, k_ascii:Cset
+global f_input:File, f_output:File, f_errout:File
+
+# a growing string buffer
+record .Buf(p:*byte, n:word, cap:word)
+
+private bputn, bputs, imagechar, cset_eq, csadd
+
+#---------------------------------------------------------------------------
+# Output.
+#---------------------------------------------------------------------------
+
+procedure .rt_outstr(fp:*byte, d:*Desc)
+    if d.dw > 0 then fwrite(d.v, 1, d.dw, fp)
+end
+
+procedure .bputn(b:*Buf, s:*byte, n:word)
+    local nc:word, np:*byte
+    if b.n + n > b.cap then {
+        nc := (b.cap + n) * 2 + 16
+        np := rt_alloc_atomic(nc)
+        if b.n > 0 then memcpy(np, b.p, b.n)
+        b.p := np
+        b.cap := nc
+    }
+    memcpy(b.p + b.n, s, n)
+    b.n +:= n
+end
+
+procedure .bputs(b:*Buf, s:*byte)
+    bputn(b, s, strlen(s))
+end
+
+# character c in an image quoted by q
+procedure .imagechar(b:*Buf, c:word, q:word)
+    local tmp:[8]byte
+    if c >= 32 & c < 127 then {
+        if c = q then {
+            tmp[0] := 92                    # \
+            tmp[1] := c
+            bputn(b, tmp, 2)
+        } else if c = 92 then bputs(b, "\\\\")
+        else {
+            tmp[0] := c
+            bputn(b, tmp, 1)
+        }
+        return
+    }
+    if c = 8 then bputs(b, "\\b")
+    else if c = 127 then bputs(b, "\\d")
+    else if c = 27 then bputs(b, "\\e")
+    else if c = 12 then bputs(b, "\\f")
+    else if c = 10 then bputs(b, "\\n")
+    else if c = 13 then bputs(b, "\\r")
+    else if c = 9 then bputs(b, "\\t")
+    else if c = 11 then bputs(b, "\\v")
+    else {
+        snprintf(tmp, 8, "\\x%02x", iand(c, 255))
+        bputs(b, tmp)
+    }
+end
+
+procedure .cset_eq(a:*Cset, b:*Cset) : int32
+    if memcmp(a.bits, b.bits, 32) = 0 then return 1
+    return 0
+end
+
+#---------------------------------------------------------------------------
+# image(x)
+#---------------------------------------------------------------------------
+
+procedure .rt_image(dp:*Desc) : Desc
+    local d:Desc, b:Buf, tmp:[128]byte, i:word, p:*byte, t:word, c:*Cset, f:*File
+    local pr:*Proc, l:*List, tb:*Table, r:*Record, nf:word, nl:word, nm:*byte, m:*Method
+    local ce:*CoExpr, s:Desc, out:Desc
+    deref(dp, d)
+    b.p := &null
+    b.n := 0
+    b.cap := 0
+    if isqual(d) ~= 0 then {
+        bputs(b, "\"")
+        p := d.v
+        every i := 0 to d.dw - 1 do imagechar(b, p[i], 34)
+        bputs(b, "\"")
+        mkstr(out, b.p, b.n)
+        return out
+    }
+    t := dtype(d)
+    if t = T_Null then return rt_strdup("&null", 5)
+    if t = T_Lrgint then return big_image(d)
+    if t = (T_Integer | T_Real) then {
+        rt_cnv_str(d, s)
+        return s
+    }
+    if t = T_Cset then {
+        c := d.v
+        if cset_eq(c, k_cset) ~= 0 then return rt_strdup("&cset", 5)
+        if cset_eq(c, k_ascii) ~= 0 then return rt_strdup("&ascii", 6)
+        if cset_eq(c, k_letters) ~= 0 then return rt_strdup("&letters", 8)
+        if cset_eq(c, k_lcase) ~= 0 then return rt_strdup("&lcase", 6)
+        if cset_eq(c, k_ucase) ~= 0 then return rt_strdup("&ucase", 6)
+        if cset_eq(c, k_digits) ~= 0 then return rt_strdup("&digits", 7)
+        bputs(b, "'")
+        every i := 0 to 255 do
+            if iand(shift_right(c.bits[shift_right(i, 6)], iand(i, 63)), 1) ~= 0 then imagechar(b, i, 39)
+        bputs(b, "'")
+    } else if t = T_File then {
+        f := d.v
+        if f = f_input then return rt_strdup("&input", 6)
+        if f = f_output then return rt_strdup("&output", 7)
+        if f = f_errout then return rt_strdup("&errout", 7)
+        if iand(f.status, 8r400) ~= 0 then return rt_window_image(d)       # a window
+        bputs(b, "file(")
+        bputn(b, f.name.v, f.name.dw)
+        bputs(b, ")")
+    } else if t = T_Proc then {
+        pr := d.v
+        if pr.kind = P_Icon then bputs(b, "procedure ")
+        else if pr.kind = P_Builtin then bputs(b, "function ")
+        else bputs(b, "record constructor ")
+        bputn(b, pr.name.v, pr.name.dw)
+    } else if t = T_List then {
+        l := d.v
+        snprintf(tmp, 128, "list_%lld(%lld)", l.id, l.size)
+        bputs(b, tmp)
+    } else if t = (T_Set | T_Table) then {
+        tb := d.v
+        if tb.title = T_Set then snprintf(tmp, 128, "set_%lld(%lld)", tb.id, tb.size)
+        else snprintf(tmp, 128, "table_%lld(%lld)", tb.id, tb.size)
+        bputs(b, tmp)
+    } else if t = T_Record then {
+        r := d.v
+        nf := r.rt.nfields
+        nl := r.rt.name.dw
+        if rt_is_object(r.rt) ~= 0 then {
+            # Unicon: "object C_n(m)", without __state and the __s, __m fields
+            nm := r.rt.name.v
+            i := 0
+            while i + 7 <= nl do {
+                if memcmp(nm + i, "__state", 7) = 0 then {
+                    nl := i
+                    break
+                }
+                i +:= 1
+            }
+            nf -:= 2
+            bputs(b, "object ")
+        } else bputs(b, "record ")
+        bputn(b, r.rt.name.v, nl)
+        snprintf(tmp, 128, "_%lld(%lld)", r.id, nf)
+        bputs(b, tmp)
+    } else if t = T_Method then {
+        m := d.v
+        return rt_image(m.proc)
+    } else if t = T_External then return rt_ext_image(d)
+    else if t = 35 then return pattern_image(d)
+    else if t = T_Coexpr then {
+        ce := d.v
+        if ce.isthread ~= 0 then snprintf(tmp, 128, "thread_%lld(%lld)", ce.id, ce.size)
+        else snprintf(tmp, 128, "co-expression_%lld(%lld)", ce.id, ce.size)
+        bputs(b, tmp)
+    } else return rt_strdup("???", 3)
+    mkstr(out, b.p, b.n)
+    return out
+end
+
+#---------------------------------------------------------------------------
+# Initialization.
+#---------------------------------------------------------------------------
+
+procedure .csadd(c:*Cset, ch:word)
+    c.bits[shift_right(ch, 6)] := ior(c.bits[shift_right(ch, 6)], shift_left(1, iand(ch, 63)))
+end
+
+procedure .init_file(f:*File, fp:*byte, status:word, name:*byte, fd:word)
+    f.title := T_File
+    f.fp := fp
+    f.status := status
+    mkstr(f.name, name, strlen(name))
+    f.fd := fd
+    f.aux := &null
+    f.extra := nulldesc
+end
+
+procedure .rt_init_data()
+    local c:word
+    k_cset.title := T_Cset
+    k_letters.title := T_Cset
+    k_ucase.title := T_Cset
+    k_lcase.title := T_Cset
+    k_digits.title := T_Cset
+    k_ascii.title := T_Cset
+    k_cset.size := -1
+    k_letters.size := -1
+    k_ucase.size := -1
+    k_lcase.size := -1
+    k_digits.size := -1
+    k_ascii.size := -1
+    every c := 0 to 255 do {
+        csadd(k_cset, c)
+        if c < 128 then csadd(k_ascii, c)
+        if c >= 65 & c <= 90 then {
+            csadd(k_ucase, c)
+            csadd(k_letters, c)
+        }
+        if c >= 97 & c <= 122 then {
+            csadd(k_lcase, c)
+            csadd(k_letters, c)
+        }
+        if c >= 48 & c <= 57 then csadd(k_digits, c)
+    }
+    init_file(f_input, stdin, Fs_Read, "&input", 0)
+    init_file(f_output, stdout, Fs_Write, "&output", 1)
+    init_file(f_errout, stderr, Fs_Write, "&errout", 2)
+    mkptr(k_input, D_File, f_input)
+    mkptr(k_output, D_File, f_output)
+    mkptr(k_errout, D_File, f_errout)
+    rt_start_clock()
+    rt_init_arity()
+end
+
+procedure .rt_flush_all()
+    fflush(stdout)
+    fflush(stderr)
+end

@@ -1,0 +1,26 @@
+# -U
+# DBM database files (stored by icnc with LMDB); key order is not
+# defined, so keys are sorted
+procedure main()
+   local d, k, L, nm
+   nm := "dbmtest" || getpid() || ".db"
+   d := open(nm, "d") | stop("open failed")
+   d["apple"] := "red"; d["banana"] := "yellow"; insert(d, "cherry", 7)
+   write(*d, " ", d["apple"], " ", image(d["nope"]), " ", member(d, "banana") | "no")
+   delete(d, "banana")
+   L := []
+   every k := key(d) do put(L, k || "=" || d[k])
+   every writes(!sort(L), " "); write()
+   L := []
+   every put(L, !d)
+   every writes(!sort(L), " "); write()
+   write(fetch(d, "cherry"), " ", image(fetch(d, "zz")) | "fails")
+   every k := 1 to 2000 do d[k] := repl("x", 100)
+   write(*d)
+   close(d)
+   d := open(nm, "dr") | stop("reopen failed")
+   write(*d, " ", d["cherry"], " ", *d[1999])
+   close(d)
+   write(image(open("missing" || getpid() || ".db", "dr")) | "missing fails")
+   every remove(nm || (".dir" | ".pag"))
+end

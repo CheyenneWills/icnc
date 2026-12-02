@@ -1,0 +1,521 @@
+#
+# rt_arith.ticn -- Icon operators, in typed Icon (see compiler/sysgen.icn).
+# The rest are in rt_ops.c.
+#
+# Calling convention: op(res, a, ...) returns S_Ret or S_Fail.  Operands
+# may be variables; operators dereference what they need.  Compiled code
+# handles the common cases inline and calls these for the rest.
+#
+
+$include "rt_types.ticn"
+
+$define INT_MIN -9223372036854775808
+$define BIG_PLUS  0
+$define BIG_MINUS 1
+$define BIG_MULT  2
+$define BIG_DIV   3
+$define BIG_MOD   4
+
+external fmod(double, double) : double
+external rt_cat_reset()
+external pattern_cat(*Desc, *Desc, *Desc)
+$define D_Pattern 16rB000000000000023
+
+global cat_end:*byte, cat_limit:*byte     # the last concatenation's buffer
+
+#---------------------------------------------------------------------------
+# Descriptors.
+#---------------------------------------------------------------------------
+
+inline mkint, mkreal, isint, isreal, dval
+private getlist, list_append_all, setop, numcmp, strcmp2
+
+procedure .mkint(d:*Desc, i:word)
+    d.dw := D_Integer
+    d.v := i
+end
+
+procedure .mkreal(d:*Desc, r:double)
+    local x:*DescR
+    x := d
+    x.dw := D_Real
+    x.r := r
+end
+
+procedure .mkptr(d:*Desc, dw:uword, p:*byte)
+    d.dw := dw
+    d.v := p
+end
+
+procedure .isint(d:*Desc) : int32
+    if d.dw = D_Integer then return 1
+    return 0
+end
+
+procedure .isreal(d:*Desc) : int32
+    if d.dw = D_Real then return 1
+    return 0
+end
+
+procedure .isqual(d:*Desc) : int32
+    if iand(d.dw, F_Nqual) = 0 then return 1
+    return 0
+end
+
+# the type code of a non-string
+procedure .dtype(d:*Desc) : word
+    return iand(d.dw, 16rff)
+end
+
+procedure .realres(d:*Desc, r:double)
+    local z:double
+    z := r - r                        # NaN for an infinity or a NaN
+    if z ~= z then rt_error(204, &null)
+    mkreal(d, r)
+end
+
+procedure .dval(d:*Desc) : double
+    local x:*DescR
+    if d.dw = D_Integer then return d.v
+    if d.dw = D_Lrgint then return big_to_real(d)
+    x := d
+    return x.r
+end
+
+# both operands as numbers: 1 if both are small integers, 2 if both are
+# integers and at least one is large, 0 if real arithmetic is needed
+procedure .arith_args(a:*Desc, b:*Desc, x:*Desc, y:*Desc) : int32
+    local av:Desc, bv:Desc
+    deref(a, av)
+    deref(b, bv)
+    if cnv_num(av, x) = 0 then rt_error(102, av)
+    if cnv_num(bv, y) = 0 then rt_error(102, bv)
+    if x.dw = D_Integer & y.dw = D_Integer then return 1
+    if x.dw = D_Real | y.dw = D_Real then return 0
+    return 2
+end
+
+#---------------------------------------------------------------------------
+# Arithmetic.
+#---------------------------------------------------------------------------
+
+procedure .op_plus(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        mkint(res, checked_add(x.v, y.v)) & return S_Ret
+        res[0] := big_arith(BIG_PLUS, x, y)
+    } else if k = 2 then res[0] := big_arith(BIG_PLUS, x, y)
+    else realres(res, dval(x) + dval(y))
+    return S_Ret
+end
+
+procedure .op_minus(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        mkint(res, checked_sub(x.v, y.v)) & return S_Ret
+        res[0] := big_arith(BIG_MINUS, x, y)
+    } else if k = 2 then res[0] := big_arith(BIG_MINUS, x, y)
+    else realres(res, dval(x) - dval(y))
+    return S_Ret
+end
+
+procedure .op_mult(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        mkint(res, checked_mul(x.v, y.v)) & return S_Ret
+        res[0] := big_arith(BIG_MULT, x, y)
+    } else if k = 2 then res[0] := big_arith(BIG_MULT, x, y)
+    else realres(res, dval(x) * dval(y))
+    return S_Ret
+end
+
+procedure .op_div(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        if y.v = 0 then rt_error(201, y)
+        if x.v = INT_MIN & y.v = -1 then res[0] := big_arith(BIG_DIV, x, y)
+        else mkint(res, x.v / y.v)
+    } else if k = 2 then res[0] := big_arith(BIG_DIV, x, y)
+    else {
+        if dval(y) = 0.0 then rt_error(204, &null)
+        realres(res, dval(x) / dval(y))
+    }
+    return S_Ret
+end
+
+procedure .op_mod(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        if y.v = 0 then rt_error(202, y)
+        if y.v = -1 then mkint(res, 0) else mkint(res, x.v % y.v)
+    } else if k = 2 then res[0] := big_arith(BIG_MOD, x, y)
+    else {
+        if dval(y) = 0.0 then rt_error(204, &null)
+        realres(res, fmod(dval(x), dval(y)))
+    }
+    return S_Ret
+end
+
+procedure .op_neg(res:*Desc, a:*Desc) : int32
+    local av:Desc, x:Desc
+    deref(a, av)
+    if cnv_num(av, x) = 0 then rt_error(102, av)
+    if x.dw = D_Integer & x.v ~= INT_MIN then mkint(res, -x.v)
+    else if x.dw = (D_Integer | D_Lrgint) then res[0] := big_neg(x)
+    else mkreal(res, -dval(x))
+    return S_Ret
+end
+
+procedure .op_number(res:*Desc, a:*Desc) : int32
+    local av:Desc
+    deref(a, av)
+    if cnv_num(av, res) = 0 then rt_error(102, av)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Comparison.  The result is the right operand (numeric comparisons:
+# converted to a number, to a real when either operand is real).
+#---------------------------------------------------------------------------
+
+procedure .numcmp(res:*Desc, a:*Desc, b:*Desc) : word
+    local x:Desc, y:Desc, k:int32, p:double, q:double
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        res[0] := y
+        if x.v < y.v then return -1
+        if x.v > y.v then return 1
+        return 0
+    }
+    if k = 2 then {
+        res[0] := y
+        return big_cmp(x, y)
+    }
+    p := dval(x)
+    q := dval(y)
+    mkreal(res, q)
+    if p < q then return -1
+    if p > q then return 1
+    return 0
+end
+
+procedure .op_numeq(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) = 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_numne(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_numlt(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) < 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_numle(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) <= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_numgt(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) > 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_numge(res:*Desc, a:*Desc, b:*Desc) : int32
+    if numcmp(res, a, b) >= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .strcmp2(res:*Desc, a:*Desc, b:*Desc) : word
+    local av:Desc, bv:Desc, x:Desc, y:Desc
+    deref(a, av)
+    deref(b, bv)
+    x := get_str(av)
+    y := get_str(bv)
+    res[0] := y
+    return lexcmp(x, y)
+end
+
+procedure .op_lexeq(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) = 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_lexne(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_lexlt(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) < 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_lexle(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) <= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_lexgt(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) > 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_lexge(res:*Desc, a:*Desc, b:*Desc) : int32
+    if strcmp2(res, a, b) >= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_eqv(res:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc
+    deref(a, av)
+    deref(b, bv)
+    res[0] := bv
+    if equiv(av, bv) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+procedure .op_neqv(res:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc
+    deref(a, av)
+    deref(b, bv)
+    res[0] := bv
+    if equiv(av, bv) = 0 then return S_Ret
+    return S_Fail
+end
+
+#---------------------------------------------------------------------------
+# Concatenation.
+#---------------------------------------------------------------------------
+
+procedure .rt_cat_reset()          # called by the collector
+    cat_end := &null
+    cat_limit := &null
+end
+
+procedure .op_cat(res:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc, x:Desc, y:Desc, n:word, cap:uword, p:*byte, xend:*byte
+    deref(a, av)
+    deref(b, bv)
+    if av.dw = D_Pattern | bv.dw = D_Pattern then {    # Unicon: pattern concatenation
+        pattern_cat(res, av, bv)
+        return S_Ret
+    }
+    x := get_str(av)
+    y := get_str(bv)
+    if y.dw = 0 then {
+        res[0] := x
+        return S_Ret
+    }
+    if x.dw = 0 then {
+        res[0] := y
+        return S_Ret
+    }
+    n := x.dw + y.dw
+    # Icon's trick: if x ends where the last concatenation result ended and
+    # that buffer has room, append in place (nothing else can refer to the
+    # bytes beyond the end of x)
+    p := x.v
+    xend := p + x.dw
+    if \cat_end & xend = cat_end & cat_end + y.dw <= cat_limit then {
+        memcpy(cat_end, y.v, y.dw)
+        cat_end +:= y.dw
+        res.dw := n
+        res.v := x.v
+        return S_Ret
+    }
+    # leave headroom so repeated s ||:= t is amortized linear
+    cap := n + n / 2 + 16
+    p := rt_alloc_atomic(cap)
+    memcpy(p, x.v, x.dw)
+    memcpy(p + x.dw, y.v, y.dw)
+    cat_end := p + n
+    cat_limit := p + cap
+    res.dw := n
+    res.v := p
+    return S_Ret
+end
+
+procedure .getlist(d:*Desc) : *List
+    if isqual(d) ~= 0 | dtype(d) ~= T_List then rt_error(108, d)
+    return d.v
+end
+
+procedure .list_append_all(dst:*List, src:*List)
+    local n:word, b:*Lelem, i:word, j:word
+    n := src.size
+    b := src.head
+    j := 0
+    i := 0
+    while i < n do {
+        while j >= b.nused do {
+            b := b.nxt
+            j := 0
+        }
+        list_put(dst, b.slots[(b.first + j) % b.nslots])
+        j +:= 1
+        i +:= 1
+    }
+end
+
+procedure .op_lconcat(res:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc, x:*List, y:*List, l:*List
+    deref(a, av)
+    deref(b, bv)
+    x := getlist(av)
+    y := getlist(bv)
+    l := list_new(0, &null)
+    list_append_all(l, x)
+    list_append_all(l, y)
+    mkptr(res, D_List, l)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Cset and set operations.
+#---------------------------------------------------------------------------
+
+$define OP_UNION 0
+$define OP_INTER 1
+$define OP_DIFF  2
+
+procedure .setop(res:*Desc, a:*Desc, b:*Desc, op:word) : int32
+    local av:Desc, bv:Desc, x:*Table, y:*Table, r:*Table, i:word, e:*Telem, isin:word
+    local cx:*Cset, cy:*Cset, c:*Cset
+    deref(a, av)
+    deref(b, bv)
+    if isqual(av) = 0 & dtype(av) = T_Set then {
+        if isqual(bv) ~= 0 | dtype(bv) ~= T_Set then rt_error(120, av)
+        x := av.v
+        y := bv.v
+        r := table_new(T_Set, nulldesc)
+        every i := 0 to x.nbuckets - 1 do {
+            e := x.buckets[i]
+            while \e do {
+                isin := 0
+                if \table_lookup(y, e.key, e.hash) then isin := 1
+                if op = OP_UNION | (op = OP_INTER & isin = 1) | (op = OP_DIFF & isin = 0) then
+                    table_insert(r, e.key, nulldesc)
+                e := e.chain
+            }
+        }
+        if op = OP_UNION then
+            every i := 0 to y.nbuckets - 1 do {
+                e := y.buckets[i]
+                while \e do {
+                    table_insert(r, e.key, nulldesc)
+                    e := e.chain
+                }
+            }
+        mkptr(res, D_Set, r)
+        return S_Ret
+    }
+    if cnv_cset(av, addr(cx)) = 0 then rt_error(120, av)
+    if cnv_cset(bv, addr(cy)) = 0 then rt_error(120, bv)
+    c := cset_new()
+    every i := 0 to 3 do {
+        if op = OP_UNION then c.bits[i] := ior(cx.bits[i], cy.bits[i])
+        else if op = OP_INTER then c.bits[i] := iand(cx.bits[i], cy.bits[i])
+        else c.bits[i] := iand(cx.bits[i], icom(cy.bits[i]))
+    }
+    mkptr(res, D_Cset, c)
+    return S_Ret
+end
+
+procedure .op_unions(res:*Desc, a:*Desc, b:*Desc) : int32
+    return setop(res, a, b, OP_UNION)
+end
+
+procedure .op_inter(res:*Desc, a:*Desc, b:*Desc) : int32
+    return setop(res, a, b, OP_INTER)
+end
+
+procedure .op_diff(res:*Desc, a:*Desc, b:*Desc) : int32
+    return setop(res, a, b, OP_DIFF)
+end
+
+procedure .op_compl(res:*Desc, a:*Desc) : int32
+    local av:Desc, x:*Cset, c:*Cset, i:word
+    deref(a, av)
+    x := get_cset(av)
+    c := cset_new()
+    every i := 0 to 3 do c.bits[i] := icom(x.bits[i])
+    mkptr(res, D_Cset, c)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Size, null tests, dereferencing and assignment.
+#---------------------------------------------------------------------------
+
+procedure .op_size(res:*Desc, a:*Desc) : int32
+    local av:Desc, t:word, rt:*RecType, s:Desc, n:word, f:*File, l:*List, tb:*Table, lst:*List
+    local r:*Record, ce:*CoExpr
+    deref(a, av)
+    if isqual(av) ~= 0 then {
+        mkint(res, av.dw)
+        return S_Ret
+    }
+    t := dtype(av)
+    if t = T_Cset then mkint(res, cset_size(av.v))
+    else if t = T_List then {
+        l := av.v
+        mkint(res, l.size)
+    } else if t = (T_Set | T_Table) then {
+        tb := av.v
+        mkint(res, tb.size)
+    } else if t = T_Record then {
+        r := av.v
+        n := r.rt.nfields
+        if rt_is_object(r.rt) ~= 0 then n -:= 2      # Unicon objects: not __s, __m
+        mkint(res, n)
+    } else if t = T_Coexpr then {
+        ce := av.v
+        if ce.tstate ~= 0 then mkint(res, (lst := ce.outbox.v).size)   # a thread: its outbox
+        else mkint(res, ce.size)
+    } else if t = T_File & iand((f := av.v).status, Fs_Dbm) ~= 0 then mkint(res, rt_dbm_size(f))
+    else if t = T_File & iand((f := av.v).status, Fs_Msg) ~= 0 then mkint(res, rt_msg_size(f))
+    else if t = (T_Integer | T_Lrgint | T_Real) then {
+        rt_cnv_str(av, s)
+        mkint(res, s.dw)
+    } else rt_error(112, av)
+    return S_Ret
+end
+
+procedure .op_nonnull(res:*Desc, a:*Desc) : int32
+    local av:Desc
+    deref(a, av)
+    if av.dw = D_Null then return S_Fail
+    res[0] := a
+    return S_Ret
+end
+
+procedure .op_null(res:*Desc, a:*Desc) : int32
+    local av:Desc
+    deref(a, av)
+    if av.dw ~= D_Null then return S_Fail
+    res[0] := a
+    return S_Ret
+end
+
+procedure .op_value(res:*Desc, a:*Desc) : int32
+    deref(a, res)
+    return S_Ret
+end
+
+procedure .op_asgn(res:*Desc, a:*Desc, b:*Desc) : int32
+    local bv:Desc
+    deref(b, bv)
+    if iand(a.dw, F_Nqual + F_Var) ~= F_Nqual + F_Var then rt_error(111, a)
+    if assign(a, bv) ~= S_Ret then return S_Fail
+    res[0] := a
+    return S_Ret
+end

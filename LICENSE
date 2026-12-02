@@ -1,0 +1,27 @@
+Zero-Clause BSD License (0BSD)
+
+Copyright (C) 2026 by Cheyenne Wills
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+-----------------------------------------------------------------------------
+
+Parts of the runtime are ports of Icon 9.5 (rcolor.r; the run-time error
+messages; icall.h's calling convention), which is in the public domain.
+
+Programs compiled by icnc include its runtime; 0BSD asks nothing of them.
+They are linked with these libraries, whose licenses permit that for
+programs under any license:
+
+   GMP        GNU LGPL v3 (or GPL v2), linked dynamically
+   libcrypt   (libxcrypt) GNU LGPL v2.1, linked dynamically
+   LMDB       OpenLDAP Public License 2.8 (BSD-style)

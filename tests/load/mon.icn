@@ -1,0 +1,19 @@
+# load() and EvGet() monitoring: run by tests/load.sh; mon.std is Unicon's output
+$include "evdefs.icn"
+procedure main()
+   local T, n
+   T := load("child", ["x"]) | stop("load failed")
+   write(type(T), " ", image(T))
+   variable("Parent", T) := &main
+   &eventsource := T
+   n := 0
+   while EvGet(cset(E_Pcall || E_Pret || E_Pfail || E_Exit)) do {
+      n +:= 1
+      write("event ", ord(&eventcode), " ", image(&eventvalue))
+      }
+   write(n, " events; source ", image(&eventsource))
+   T := load("child")
+   write("result: ", image(@T))
+   write("again: ", image(@T) | "fails")
+   write(image(keyword("&progname", T)))
+end

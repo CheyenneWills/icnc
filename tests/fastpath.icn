@@ -1,0 +1,101 @@
+# edge cases of the inline fast paths (integer/real arithmetic,
+# comparisons, assignment, to-by)
+global g
+record point(x, y)
+record p3(z, y, x)
+record box(a, b)
+record swapme(v)
+procedure main()
+   big := 9223372036854775807
+   write(big + 1, " ", -big - 2, " ", big * 2, " ", 3037000500 * 3037000500)
+   write(7 / -2, " ", -7 % 2, " ", 7 % -1, " ", (-9223372036854775807 - 1) / -1)
+   write(1 + 2.5, " ", 2.5 + 1, " ", 1.5 * 2.0, " ", 7.0 / 2, " ", 7.5 % 2.0)
+   write("3" + 4, " ", 4 - "1.5", " ", "10" * "10")
+   write(1 < 2, " ", 2.5 > 1, " ", 3 = 3.0, " ", "3" < 4, " ", (2 < 1) | "no")
+   write(1.0 < 2.0, " ", (2.0 <= 1.0) | "no", " ", 5 ~= 6, " ", (5 ~= 5) | "same")
+   L := [1, 2, 3]
+   x := L[2]; x := 9; write(L[2], " ", x)
+   L[1] := 7; write(L[1])
+   y := x; y +:= 1; write(x, " ", y)
+   g := 5; g +:= g; write(g)
+   "abc" ? { p := &pos; &pos := 3; q := &pos; write(p, q, " ", &subject) }
+   s := "x"; t := s; t ||:= "y"; write(s, t)
+   every writes(10 to 1 by -3, " "); write()
+   every writes(1 to 2 by 0.5, " "); write()
+   every writes(1 to 0, " "); write("(empty)")
+   every writes(("1" to "3") + 0, " "); write()
+   n := 0
+   every i := 1 to 100000 do n +:= i
+   write(n)
+   every i := 1 to 5 do if i % 2 = 0 then writes(i, " ")
+   write()
+   z := 0.0
+   every i := 1 to 10 do z +:= 1.0 / i
+   write(z)
+   subscripts()
+   lexcompares()
+   records()
+end
+
+procedure subscripts()
+   L := [10, 20, 30]
+   write(L[1], " ", L[-1], " ", L[0] | "fail0", " ", L[4] | "fail4", " ", L[-3], " ", L[-4] | "failm4")
+   L[2] := 99; L[-1] +:= 1; write(L[1], L[2], L[3])
+   M := []
+   every put(M, 1 to 100)                       # several element blocks
+   write(M[1], " ", M[8], " ", M[9], " ", M[50], " ", M[100], " ", M[-1], " ", M[-100])
+   every 1 to 5 do get(M)                       # head block partly consumed
+   every push(M, -1 to -3 by -1)                # circular buffer wraps
+   write(M[1], " ", M[2], " ", M[3], " ", M[4], " ", M[*M])
+   s := 0; every s +:= M[1 to *M]; write(s)
+   N := [[1, 2], [3, 4]]
+   write(N[2][1], " ", N[1][-1]); N[2][2] := 7; write(N[2][2])
+   x := L[1]; x := 5; write(L[1])
+   t := "hello"
+   write(t[1], t[-1], " ", t[0] | "f0", " ", t[6] | "f6", " ", t[5])
+   if t[2] == "e" then write("eq")
+   write(t[1] || t[2] || t[3], " ", *t[2])
+   t[1] := "J"; write(t)
+   u := "abc"
+   write(u[1] || (u := "zz"))                   # must see the new u
+   v := "xyz"; w := v[2]; w := "Q"; write(v, w)
+   T := table(0); T["k"] := 4; write(T["k"], " ", T["nope"])
+   R := [12345]; write(R[1][2] | "int subscript fails")
+   y := 12345; write(y[2])
+   C := 'ab'; write(C[1])
+end
+
+procedure lexcompares()
+   every a := "" | "a" | "ab" | "abc" | "b" | "\xff" | "\x01" do {
+      every b := "" | "a" | "ab" | "b" | "\xff" do
+         writes((a == b) | "-", (a ~== b) | "-", (a << b) | "-", (a <<= b) | "-",
+                (a >> b) | "-", (a >>= b) | "-", " ")
+      write()
+      }
+   write(3 == "3", " ", ("10" << 9) | "no", " ", image(("x" == "x") || "y"))
+   s := "hello"
+   every i := 1 to *s do if s[i] == "l" then writes(i, " ")
+   write()
+end
+
+procedure records()
+   p := point(1, 2)
+   q := p3(7, 8, 9)
+   every r := p | q | p | q do writes(r.x, ",", r.y, " ")   # one site, two layouts
+   write()
+   p.x := 10; p.y +:= 5; write(p.x, " ", p.y)
+   b := box(point(1, 2), [p3(4, 5, 6)])
+   b.a.x := 99; write(b.a.x, " ", b.b[1].z, " ", b.b[1].x)
+   b.b[1].y +:= 100; write(b.b[1].y)
+   L := [point(3, 4), point(5, 6)]
+   s := 0; every s +:= (!L).x; write(s)
+   write(point(1).y === &null, " ", point(1, 2, 3).y)
+   write(image(point(0, 0)), " ", image(p3()), " ", type(q))
+   t := 0; every i := 1 to 1000 do t +:= point(i, i).x; write(t)
+   swapme := pt2; write(swapme(5))
+   w := swapme; write(w(6))
+end
+
+procedure pt2(n)
+   return n * 2
+end

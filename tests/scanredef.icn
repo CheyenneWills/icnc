@@ -1,0 +1,12 @@
+# user-defined procedures that replace built-in scanning functions
+procedure main()
+   "abcdef" ? write(tab(3), " ", &pos, " ", upto('d'), " ", many('a'))
+end
+
+procedure tab(i)
+   return "user tab " || i
+end
+
+procedure upto(c)
+   suspend 42 | 43
+end

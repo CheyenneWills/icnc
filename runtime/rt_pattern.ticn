@@ -1,0 +1,1065 @@
+#
+# rt_pattern.ticn -- Unicon's SNOBOL4/SPITBOL-style patterns, in typed Icon
+# (see compiler/sysgen.icn).
+#
+# A pattern value is a tree of nodes.  s ?? p (pattern_match) searches s
+# for p, unanchored, producing each match's substring.  The matcher is an
+# iterative backtracking machine: a node to match, a cursor, a
+# continuation (what remains to be matched after the node) and a stack of
+# choice points; continuations, choice points and pending conditional
+# assignments are persistent lists on the heap.  Unevaluated expressions
+# (`x`, `f(x)`, `o.m(x)`) are resolved when they are matched and may run
+# Icon code, so the matcher's state is reachable from a root (match_chain)
+# whenever it calls out.
+#
+# This follows Unicon's observable behaviour (results, images, element
+# counts, serial numbers); it is not derived from Unicon's implementation.
+#
+
+$include "rt_types.ticn"
+
+$define T_Pattern 35
+$define T_PNode   36
+$define T_PCont   37
+$define T_PAsg    38
+$define T_PBack   39
+$define T_PState  40
+$define D_Pattern 16rB000000000000023
+$define D_PState  16rB000000000000028
+$define D_PNode   16rB000000000000024
+
+# node kinds
+$define K_STR      1
+$define K_ANY      2
+$define K_NOTANY   3
+$define K_SPAN     4
+$define K_NSPAN    5
+$define K_BREAK    6
+$define K_BREAKX   7
+$define K_LEN      8
+$define K_POS      9
+$define K_RPOS    10
+$define K_TAB     11
+$define K_RTAB    12
+$define K_REM     13
+$define K_ARB     14
+$define K_ARBNO   15
+$define K_BAL     16
+$define K_FENCE   17
+$define K_FENCEP  18
+$define K_FAIL    19
+$define K_SUCCEED 20
+$define K_ABORT   21
+$define K_CAT     22
+$define K_ALT     23
+$define K_IMM     24
+$define K_ONM     25
+$define K_SETCUR  26
+$define K_UNEVAL  27
+$define K_CALL    28
+
+# continuation kinds
+$define C_NODE   0
+$define C_IMM    1
+$define C_ONM    2
+$define C_ARBNO  3
+$define C_FENCE  4
+
+# choice point kinds
+$define B_ALT     0
+$define B_ARB     1
+$define B_ARBNO   2
+$define B_BAL     3
+$define B_BREAKX  4
+$define B_SUCCEED 5
+$define B_ABORT   6
+
+# match results
+$define M_OK     1
+$define M_FAIL   0
+$define M_ABORT -1
+
+record .Pat(title:word, id:word, nelem:word, node:*PNode)
+# a: a string, cset, variable or call list; b: a name or image text
+record .PNode(title:word, kind:word, n:word, a:Desc, b:Desc, l:*PNode, r:*PNode)
+record .Cont(title:word, kind:word, node:*PNode, data:word, nxt:*Cont)
+record .Asg(title:word, var:Desc, start:word, stop:word, nxt:*Asg)
+record .Bt(title:word, kind:word, node:*PNode, cursor:word, n:word, cont:*Cont, pend:*Asg, nxt:*Bt)
+record .PState(title:word, subj:Desc, node:*PNode, cont:*Cont, pend:*Asg, top:*Bt, prev:*PState)
+record .MBuf(p:*byte, n:word, cap:word)
+
+signature .MarkDesc(*Desc)
+
+external rt_add_marker(*byte)
+external rt_strbuf(word) : *byte
+external rt_strdup(*byte, word) : Desc
+external rt_image(*Desc) : Desc
+external rt_callproc(*Desc, int32, *Desc, *Desc) : int32
+external str2proc(*Desc, int32) : *Proc
+external lookup_var(*Frame, *Desc, *Desc) : int32
+external rt_curframe : *Frame
+external k_subject : Desc
+external substr_result(*Desc, *Desc, *Desc, word, word)
+external op_field(*Desc, *Desc, *Desc) : int32
+external rt_keyword_named(*Desc, *Desc) : int32
+external snprintf(*byte, uword, *byte, ...) : int32
+external get_int(*Desc) : word
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external isvar(*Desc) : int32
+external gen_suspend(*Desc, *Gen) : int32
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+global pattern_serial:word
+global match_chain:Desc             # the active matches' states (a GC root)
+global marker_set:word
+
+private newnode, newpat, ispat, csmember, cnv_pattern, cont, push_bt, match_at, mbputs, mbputn
+private node_image, simple, nullable, resolve_value, call_node, prim
+
+#---------------------------------------------------------------------------
+# Construction.
+#---------------------------------------------------------------------------
+
+procedure .csmember(c:*Cset, ch:word) : int32
+    return iand(shift_right(c.bits[shift_right(ch, 6)], iand(ch, 63)), 1)
+end
+
+procedure .ispat(d:*Desc) : int32
+    if d.dw = D_Pattern then return 1
+    return 0
+end
+
+procedure .newnode(kind:word) : *PNode
+    local p:*PNode
+    p := rt_alloc_block(sizeof(PNode))
+    p.title := T_PNode
+    p.kind := kind
+    p.a := nulldesc
+    p.b := nulldesc
+    return p
+end
+
+procedure .newpat(res:*Desc, node:*PNode, nelem:word)
+    local p:*Pat
+    p := rt_alloc_block(sizeof(Pat))
+    p.title := T_Pattern
+    p.id := pattern_serial              # serials start at 0, as Unicon's
+    pattern_serial +:= 1
+    p.nelem := nelem
+    p.node := node
+    mkptr(res, D_Pattern, p)
+end
+
+# x as a pattern: a cset matches like Any, other values as strings
+procedure .cnv_pattern(x:*Desc, res:*Desc) : int32
+    local n:*PNode, c:*Cset, s:Desc
+    if ispat(x) ~= 0 then {
+        res[0] := x
+        return 1
+    }
+    if isqual(x) = 0 & dtype(x) = T_Cset then {
+        n := newnode(K_ANY)
+        n.a := x
+        newpat(res, n, 1)
+        return 1
+    }
+    if rt_cnv_str(x, s) = 0 then return 0
+    n := newnode(K_STR)
+    n.a := s
+    newpat(res, n, 1)
+    return 1
+end
+
+procedure .getpat(x:*Desc, res:*Desc)
+    if cnv_pattern(x, res) = 0 then rt_error(127, x)
+end
+
+procedure .patof(d:*Desc) : *Pat
+    return d.v
+end
+
+# a primitive with an argument a (a cset) or n (an integer)
+procedure .prim(res:*Desc, kind:word, a:*Desc, n:word)
+    local nd:*PNode
+    nd := newnode(kind)
+    if \a then nd.a := a
+    nd.n := n
+    newpat(res, nd, 1)
+end
+
+procedure .cset_arg(nargs:int32, argv:*Desc, d:*Desc)
+    local c:*Cset
+    c := get_cset(arg(nargs, argv, 0))
+    mkptr(d, D_Cset, c)
+end
+
+function .Any
+    local c:Desc
+    cset_arg(nargs, argv, c)
+    prim(res, K_ANY, c, 0)
+    return S_Ret
+end
+
+function .NotAny
+    local c:Desc
+    cset_arg(nargs, argv, c)
+    prim(res, K_NOTANY, c, 0)
+    return S_Ret
+end
+
+function .Span
+    local c:Desc
+    cset_arg(nargs, argv, c)
+    prim(res, K_SPAN, c, 0)
+    return S_Ret
+end
+
+function .Nspan
+    local c:Desc
+    cset_arg(nargs, argv, c)
+    prim(res, K_NSPAN, c, 0)
+    return S_Ret
+end
+
+function .Break
+    local c:Desc
+    cset_arg(nargs, argv, c)
+    prim(res, K_BREAK, c, 0)
+    return S_Ret
+end
+
+function .Breakx
+    local c:Desc, nd:*PNode
+    cset_arg(nargs, argv, c)
+    nd := newnode(K_BREAKX)
+    nd.a := c
+    newpat(res, nd, 3)                  # three elements, as SPITBOL's
+    return S_Ret
+end
+
+function .Len
+    prim(res, K_LEN, &null, get_int(arg(nargs, argv, 0)))
+    return S_Ret
+end
+
+function .Pos
+    prim(res, K_POS, &null, get_int(arg(nargs, argv, 0)))
+    return S_Ret
+end
+
+function .Rpos
+    prim(res, K_RPOS, &null, get_int(arg(nargs, argv, 0)))
+    return S_Ret
+end
+
+function .Tab
+    local n:word
+    n := get_int(arg(nargs, argv, 0))
+    if n = 0 then prim(res, K_RTAB, &null, 0)      # Tab(0) is Rtab(0), as in Unicon
+    else prim(res, K_TAB, &null, n)
+    return S_Ret
+end
+
+function .Rtab
+    prim(res, K_RTAB, &null, get_int(arg(nargs, argv, 0)))
+    return S_Ret
+end
+
+function .Rem
+    prim(res, K_REM, &null, 0)
+    return S_Ret
+end
+
+function .Arb
+    newpat(res, newnode(K_ARB), 2)
+    return S_Ret
+end
+
+function .Bal
+    prim(res, K_BAL, &null, 0)
+    return S_Ret
+end
+
+function .Fail
+    prim(res, K_FAIL, &null, 0)
+    return S_Ret
+end
+
+function .Succeed
+    prim(res, K_SUCCEED, &null, 0)
+    return S_Ret
+end
+
+function .Abort
+    prim(res, K_ABORT, &null, 0)
+    return S_Ret
+end
+
+# P can match the null string
+procedure .nullable(p:*PNode) : int32
+    local k:word
+    k := p.kind
+    if k = K_STR then {
+        if p.a.dw = 0 then return 1
+        return 0
+    }
+    if k = (K_ANY | K_NOTANY | K_SPAN | K_BAL) then return 0
+    if k = K_LEN then {
+        if p.n > 0 then return 0
+        return 1
+    }
+    if k = K_CAT then {
+        if nullable(p.l) ~= 0 & nullable(p.r) ~= 0 then return 1
+        return 0
+    }
+    if k = K_ALT then {
+        if nullable(p.l) ~= 0 | nullable(p.r) ~= 0 then return 1
+        return 0
+    }
+    if k = (K_IMM | K_ONM | K_FENCEP) then return nullable(p.l)
+    return 1
+end
+
+# a simple pattern: no alternatives and no null match (Arbno then needs
+# one element; otherwise three)
+procedure .simple(p:*PNode) : int32
+    local k:word
+    k := p.kind
+    if k = (K_ALT | K_ARB | K_ARBNO | K_BAL | K_BREAKX | K_SUCCEED | K_UNEVAL | K_CALL) then return 0
+    if k = K_CAT then {
+        if simple(p.l) ~= 0 & simple(p.r) ~= 0 & nullable(p) = 0 then return 1
+        return 0
+    }
+    if k = (K_IMM | K_ONM | K_FENCEP) then return 0
+    if nullable(p) ~= 0 then return 0
+    return 1
+end
+
+function .Arbno
+    local p:Desc, nd:*PNode, pp:*Pat
+    getpat(arg(nargs, argv, 0), p)
+    pp := patof(p)
+    nd := newnode(K_ARBNO)
+    nd.l := pp.node
+    if simple(pp.node) ~= 0 then newpat(res, nd, pp.nelem + 1)
+    else newpat(res, nd, pp.nelem + 3)
+    return S_Ret
+end
+
+function .Fence
+    local p:Desc, nd:*PNode, pp:*Pat
+    if nargs = 0 | nullarg(nargs, argv, 0) ~= 0 then {
+        prim(res, K_FENCE, &null, 0)
+        return S_Ret
+    }
+    getpat(argv[0], p)
+    pp := patof(p)
+    nd := newnode(K_FENCEP)
+    nd.l := pp.node
+    newpat(res, nd, pp.nelem + 2)
+    return S_Ret
+end
+
+# L || R, when either is a pattern (op_cat); a string operand becomes a
+# pattern (taking a serial number, as in Unicon)
+procedure .pattern_cat(res:*Desc, a:*Desc, b:*Desc)
+    local l:Desc, r:Desc, nd:*PNode, lp:*Pat, rp:*Pat
+    getpat(a, l)
+    getpat(b, r)
+    lp := patof(l)
+    rp := patof(r)
+    nd := newnode(K_CAT)
+    nd.l := lp.node
+    nd.r := rp.node
+    newpat(res, nd, lp.nelem + rp.nelem)
+end
+
+function .pattern_concat
+    pattern_cat(res, arg(nargs, argv, 0), arg(nargs, argv, 1))
+    return S_Ret
+end
+
+function .pattern_alternate
+    local l:Desc, r:Desc, nd:*PNode, lp:*Pat, rp:*Pat
+    getpat(arg(nargs, argv, 0), l)
+    getpat(arg(nargs, argv, 1), r)
+    lp := patof(l)
+    rp := patof(r)
+    nd := newnode(K_ALT)
+    nd.l := lp.node
+    nd.r := rp.node
+    newpat(res, nd, lp.nelem + rp.nelem + 1)
+    return S_Ret
+end
+
+# pattern_assign_immediate(P, name, var) and pattern_assign_onmatch(...)
+procedure .assign_pat(res:*Desc, nargs:int32, argv:*Desc, kind:word) : int32
+    local p:Desc, pv:Desc, nd:*PNode, pp:*Pat
+    deref(arg(nargs, argv, 0), pv)
+    getpat(pv, p)
+    pp := patof(p)
+    nd := newnode(kind)
+    nd.l := pp.node
+    deref(arg(nargs, argv, 1), nd.b)
+    nd.a := arg(nargs, argv, 2)
+    if isvar(nd.a) = 0 then rt_error(111, nd.a)
+    newpat(res, nd, pp.nelem + 2)
+    return S_Ret
+end
+
+function .pattern_assign_immediate raw
+    return assign_pat(res, nargs, argv, K_IMM)
+end
+
+function .pattern_assign_onmatch raw
+    return assign_pat(res, nargs, argv, K_ONM)
+end
+
+function .pattern_setcur raw
+    local nd:*PNode
+    nd := newnode(K_SETCUR)
+    deref(arg(nargs, argv, 0), nd.b)
+    nd.a := arg(nargs, argv, 1)
+    if isvar(nd.a) = 0 then rt_error(111, nd.a)
+    newpat(res, nd, 1)
+    return S_Ret
+end
+
+function .pattern_unevalvar
+    local nd:*PNode
+    nd := newnode(K_UNEVAL)
+    if rt_cnv_str(arg(nargs, argv, 0), nd.b) = 0 then rt_error(103, arg(nargs, argv, 0))
+    newpat(res, nd, 1)
+    return S_Ret
+end
+
+# unevaluated calls: argv[0] is a list [name, arg...] (method calls:
+# [object, method, arg...]) of the expressions' texts
+procedure .call_node(res:*Desc, nargs:int32, argv:*Desc, mode:word) : int32
+    local nd:*PNode
+    if isqual(arg(nargs, argv, 0)) ~= 0 | dtype(arg(nargs, argv, 0)) ~= T_List then
+        rt_error(108, arg(nargs, argv, 0))
+    nd := newnode(K_CALL)
+    nd.a := argv[0]
+    nd.n := mode
+    newpat(res, nd, 1)
+    return S_Ret
+end
+
+function .pattern_boolfunccall
+    return call_node(res, nargs, argv, 0)
+end
+
+function .pattern_stringfunccall
+    return call_node(res, nargs, argv, 1)
+end
+
+function .pattern_boolmethodcall
+    return call_node(res, nargs, argv, 2)
+end
+
+function .pattern_stringmethodcall
+    return call_node(res, nargs, argv, 3)
+end
+
+#---------------------------------------------------------------------------
+# image()
+#---------------------------------------------------------------------------
+
+procedure .mbputn(b:*MBuf, s:*byte, n:word)
+    local nc:word, np:*byte
+    if b.n + n > b.cap then {
+        nc := (b.cap + n) * 2 + 16
+        np := rt_alloc_atomic(nc)
+        if b.n > 0 then memcpy(np, b.p, b.n)
+        b.p := np
+        b.cap := nc
+    }
+    if n > 0 then memcpy(b.p + b.n, s, n)
+    b.n +:= n
+end
+
+procedure .mbputs(b:*MBuf, s:*byte)
+    mbputn(b, s, strlen(s))
+end
+
+procedure .mbputd(b:*MBuf, d:*Desc)
+    mbputn(b, d.v, d.dw)
+end
+
+procedure .mbputimage(b:*MBuf, d:*Desc)
+    local im:Desc
+    im := rt_image(d)
+    mbputd(b, im)
+end
+
+procedure .mbputint(b:*MBuf, n:word)
+    local tmp:[32]byte
+    snprintf(tmp, 32, "%lld", n)
+    mbputs(b, tmp)
+end
+
+# Name(arg)
+procedure .fnimage(b:*MBuf, name:*byte, nd:*PNode, isint:word)
+    mbputs(b, name)
+    mbputs(b, "(")
+    if isint ~= 0 then mbputint(b, nd.n)
+    else if nd.a.dw ~= D_Null then mbputimage(b, nd.a)
+    mbputs(b, ")")
+end
+
+procedure .call_image(b:*MBuf, nd:*PNode)
+    local l:*List, i:word, first:word
+    l := nd.a.v
+    mbputs(b, "`")
+    if nd.n >= 2 then {
+        mbputd(b, list_elem(l, 1))
+        mbputs(b, ".")
+        mbputd(b, list_elem(l, 2))
+        first := 3
+    } else {
+        mbputd(b, list_elem(l, 1))
+        first := 2
+    }
+    mbputs(b, "(")
+    every i := first to l.size do {
+        if i > first then mbputs(b, ", ")
+        mbputd(b, list_elem(l, i))
+    }
+    mbputs(b, ")`")
+end
+
+procedure .node_image(b:*MBuf, nd:*PNode)
+    local k:word
+    k := nd.kind
+    if k = K_STR then mbputimage(b, nd.a)
+    else if k = K_ANY then fnimage(b, "Any", nd, 0)
+    else if k = K_NOTANY then fnimage(b, "NotAny", nd, 0)
+    else if k = K_SPAN then fnimage(b, "Span", nd, 0)
+    else if k = K_NSPAN then fnimage(b, "NSpan", nd, 0)
+    else if k = K_BREAK then fnimage(b, "Break", nd, 0)
+    else if k = K_BREAKX then fnimage(b, "Breakx", nd, 0)
+    else if k = K_LEN then fnimage(b, "Len", nd, 1)
+    else if k = K_POS then fnimage(b, "Pos", nd, 1)
+    else if k = K_RPOS then fnimage(b, "Rpos", nd, 1)
+    else if k = K_TAB then fnimage(b, "Tab", nd, 1)
+    else if k = K_RTAB then fnimage(b, "Rtab", nd, 1)
+    else if k = K_REM then mbputs(b, "Rem()")
+    else if k = K_ARB then mbputs(b, "Arb()")
+    else if k = K_BAL then mbputs(b, "Bal()")
+    else if k = K_FENCE then mbputs(b, "Fence()")
+    else if k = K_FAIL then mbputs(b, "Fail()")
+    else if k = K_SUCCEED then mbputs(b, "Succeed()")
+    else if k = K_ABORT then mbputs(b, "Abort()")
+    else if k = K_ARBNO then {
+        mbputs(b, "Arbno(")
+        node_image(b, nd.l)
+        mbputs(b, ")")
+    } else if k = K_FENCEP then {
+        mbputs(b, "Fence(")
+        node_image(b, nd.l)
+        mbputs(b, ")")
+    } else if k = K_CAT then {
+        node_image(b, nd.l)
+        if nd.r.kind = K_SETCUR then {
+            mbputs(b, " .> ")              # a cursor assignment follows its element
+            mbputd(b, nd.r.b)
+        } else {
+            mbputs(b, " || ")
+            node_image(b, nd.r)
+        }
+    } else if k = K_ALT then {
+        mbputs(b, "(")
+        node_image(b, nd.l)
+        mbputs(b, " .| ")
+        node_image(b, nd.r)
+        mbputs(b, ")")
+    } else if k = (K_IMM | K_ONM) then {
+        mbputs(b, "(")
+        node_image(b, nd.l)
+        if k = K_IMM then mbputs(b, ") => ") else mbputs(b, ") -> ")
+        mbputd(b, nd.b)
+    } else if k = K_SETCUR then {
+        mbputs(b, ".> ")
+        mbputd(b, nd.b)
+    } else if k = K_UNEVAL then {
+        mbputs(b, "`")
+        mbputd(b, nd.b)
+        mbputs(b, "`")
+    } else if k = K_CALL then call_image(b, nd)
+end
+
+# image(p): "pattern_n(elements) = expression"
+procedure .pattern_image(d:*Desc) : Desc
+    local b:MBuf, p:*Pat, out:Desc
+    p := d.v
+    b.p := &null
+    b.n := 0
+    b.cap := 0
+    mbputs(b, "pattern_")
+    mbputint(b, p.id)
+    mbputs(b, "(")
+    mbputint(b, p.nelem)
+    mbputs(b, ") = ")
+    node_image(b, p.node)
+    mkstr(out, b.p, b.n)
+    return out
+end
+
+function .pindex_image
+    if ispat(arg(nargs, argv, 0)) = 0 then rt_error(127, arg(nargs, argv, 0))
+    res[0] := pattern_image(argv[0])
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Matching.
+#---------------------------------------------------------------------------
+
+procedure .cont(kind:word, node:*PNode, data:word, nxt:*Cont) : *Cont
+    local c:*Cont
+    c := rt_alloc_block(sizeof(Cont))
+    c.title := T_PCont
+    c.kind := kind
+    c.node := node
+    c.data := data
+    c.nxt := nxt
+    return c
+end
+
+procedure .push_bt(kind:word, node:*PNode, cursor:word, n:word, k:*Cont, pend:*Asg, top:*Bt) : *Bt
+    local b:*Bt
+    b := rt_alloc_block(sizeof(Bt))
+    b.title := T_PBack
+    b.kind := kind
+    b.node := node
+    b.cursor := cursor
+    b.n := n
+    b.cont := k
+    b.pend := pend
+    b.nxt := top
+    return b
+end
+
+# the GC marker: the active matches' states
+procedure .mark_matches(mark:MarkDesc)
+    mark(match_chain)
+end
+
+# the end of the shortest balanced string starting at c beyond position
+# from, or 0 (strings start with neither ")" nor end within parentheses)
+procedure .bal_end(s:*byte, len:word, c:word, from:word) : word
+    local depth:word, i:word, ch:word
+    depth := 0
+    i := c
+    while i <= len do {
+        ch := s[i - 1]
+        if ch = 40 then depth +:= 1
+        else if ch = 41 then {
+            depth -:= 1
+            if depth < 0 then return 0
+        }
+        i +:= 1
+        if depth = 0 & i > from then return i
+    }
+    return 0
+end
+
+# the value of an unevaluated argument given by its text
+procedure .resolve_value(t:*Desc, res:*Desc)
+    local p:*byte, n:word, comp:word, s:Desc, c:*Cset, cv:Desc, i:word, nc:*Cset
+    p := t.v
+    n := t.dw
+    comp := 0
+    if n > 0 & p[0] = 126 then {                 # ~x: the complement
+        p +:= 1
+        n -:= 1
+        comp := 1
+    }
+    if n >= 2 & p[0] = 34 then mkstr(res, p + 1, n - 2)          # "string"
+    else if n >= 2 & p[0] = 39 then {                            # 'cset'
+        mkstr(s, p + 1, n - 2)
+        mkptr(res, D_Cset, get_cset(s))
+    } else if n > 0 & p[0] = 38 then {                             # &keyword, as a cset
+        mkstr(s, p, n)
+        if rt_keyword_named(s, cv) = 0 then rt_error(160, s)
+        mkptr(res, D_Cset, get_cset(cv))
+    } else if n > 0 & p[0] >= 48 & p[0] <= 57 then {               # a number
+        mkstr(s, p, n)
+        if cnv_num(s, res) = 0 then rt_error(160, s)
+    } else {                                                        # a variable
+        mkstr(s, p, n)
+        if lookup_var(rt_curframe, s, cv) = 0 then rt_error(160, s)
+        deref(cv, res)
+    }
+    if comp ~= 0 then {
+        c := get_cset(res)
+        nc := cset_new()
+        every i := 0 to 3 do nc.bits[i] := icom(c.bits[i])
+        mkptr(res, D_Cset, nc)
+    }
+end
+
+# call an unevaluated function or method; S_Ret with its result, or S_Fail
+procedure .do_call(nd:*PNode, res:*Desc) : int32
+    local l:*List, args:*Desc, n:word, i:word, first:word, fn:Desc, obj:Desc, ov:Desc, nm:Desc
+    local p:*Proc
+    l := nd.a.v
+    if nd.n >= 2 then {
+        # o.m(args): the method, bound to the object
+        if lookup_var(rt_curframe, list_elem(l, 1), ov) = 0 then rt_error(160, list_elem(l, 1))
+        deref(ov, obj)
+        nm := list_elem(l, 2)
+        if op_field(fn, obj, nm) ~= S_Ret then rt_error(163, obj)
+        deref(fn, fn)
+        first := 3
+    } else {
+        p := str2proc(list_elem(l, 1), l.size - 1)
+        if /p then rt_error(106, list_elem(l, 1))
+        mkptr(fn, D_Proc, p)
+        first := 2
+    }
+    n := l.size - first + 1
+    args := rt_alloc_descs((n + 1) * sizeof(Desc))
+    every i := first to l.size do resolve_value(list_elem(l, i), args[i - first])
+    return rt_callproc(fn, n, args, res)
+end
+
+#
+# Match nd against s (length len) from cursor c0, unanchored in the sense
+# that the caller tries successive starts.  st is the match's rooted state.
+# Returns M_OK (stop[0] is the end; the conditional assignments are done),
+# M_FAIL or M_ABORT.
+#
+procedure .match_at(st:*PState, s:*byte, len:word, nd0:*PNode, c0:word, stop:*word) : int32
+    local nd:*PNode, c:word, k:*Cont, pend:*Asg, top:*Bt, kind:word, ch:word, n:word, t:word
+    local cs:*Cset, b:*Bt, a:*Asg, sub:Desc, v:Desc, pv:Desc, pp:*Pat, r:word, cp:*byte
+    local fin:*Asg, rev:*Asg, cv:Desc
+    nd := nd0
+    c := c0
+    k := &null
+    pend := &null
+    top := &null
+    repeat {
+        # nd is the next node to match, or null: take the continuation
+        if /nd then {
+            if /k then {
+                # success: the conditional assignments, in order
+                rev := &null
+                while \pend do {
+                    a := rt_alloc_block(sizeof(Asg))
+                    a[0] := pend
+                    a.nxt := rev
+                    rev := a
+                    pend := pend.nxt
+                }
+                st.top := &null
+                st.pend := rev
+                while \rev do {
+                    mkstr(sub, s + rev.start - 1, rev.stop - rev.start)
+                    assign(rev.var, sub)
+                    rev := rev.nxt
+                }
+                stop[0] := c
+                return M_OK
+            }
+            kind := k.kind
+            if kind = C_NODE then {
+                nd := k.node
+                k := k.nxt
+                next
+            }
+            if kind = C_IMM then {
+                mkstr(sub, s + k.data - 1, c - k.data)
+                assign(k.node.a, sub)
+                k := k.nxt
+                next
+            }
+            if kind = C_ONM then {
+                a := rt_alloc_block(sizeof(Asg))
+                a.title := T_PAsg
+                a.var := k.node.a
+                a.start := k.data
+                a.stop := c
+                a.nxt := pend
+                pend := a
+                k := k.nxt
+                next
+            }
+            if kind = C_ARBNO then {
+                # one more iteration matched: it must have advanced
+                if c > k.data then {
+                    top := push_bt(B_ARBNO, k.node, c, 0, k.nxt, pend, top)
+                    k := k.nxt
+                    next
+                }
+            } else if kind = C_FENCE then {
+                top := k.data                 # Fence(P): forget P's alternatives
+                k := k.nxt
+                next
+            }
+            # fall through to failure
+        } else {
+            kind := nd.kind
+            if kind = K_STR then {
+                n := nd.a.dw
+                if c + n - 1 <= len & (n = 0 | memcmp(s + c - 1, nd.a.v, n) = 0) then {
+                    c +:= n
+                    nd := &null
+                    next
+                }
+            } else if kind = (K_ANY | K_NOTANY) then {
+                if c <= len then {
+                    cs := nd.a.v
+                    t := csmember(cs, s[c - 1])
+                    if (kind = K_ANY & t ~= 0) | (kind = K_NOTANY & t = 0) then {
+                        c +:= 1
+                        nd := &null
+                        next
+                    }
+                }
+            } else if kind = (K_SPAN | K_NSPAN) then {
+                cs := nd.a.v
+                t := c
+                while t <= len & csmember(cs, s[t - 1]) ~= 0 do t +:= 1
+                if t > c | kind = K_NSPAN then {
+                    c := t
+                    nd := &null
+                    next
+                }
+            } else if kind = (K_BREAK | K_BREAKX) then {
+                cs := nd.a.v
+                t := c
+                while t <= len & csmember(cs, s[t - 1]) = 0 do t +:= 1
+                if t <= len then {
+                    if kind = K_BREAKX then top := push_bt(B_BREAKX, nd, t, 0, k, pend, top)
+                    c := t
+                    nd := &null
+                    next
+                }
+            } else if kind = K_LEN then {
+                if nd.n >= 0 & c + nd.n <= len + 1 then {
+                    c +:= nd.n
+                    nd := &null
+                    next
+                }
+            } else if kind = K_POS then {
+                if c = cvpos(nd.n, len) then {
+                    nd := &null
+                    next
+                }
+            } else if kind = K_RPOS then {
+                if c = len + 1 - nd.n then {
+                    nd := &null
+                    next
+                }
+            } else if kind = (K_TAB | K_RTAB) then {
+                if kind = K_TAB then t := cvpos(nd.n, len) else t := len + 1 - nd.n
+                if t >= c & t <= len + 1 & t > 0 then {
+                    c := t
+                    nd := &null
+                    next
+                }
+            } else if kind = K_REM then {
+                c := len + 1
+                nd := &null
+                next
+            } else if kind = K_ARB then {
+                top := push_bt(B_ARB, nd, c, 1, k, pend, top)
+                nd := &null
+                next
+            } else if kind = K_ARBNO then {
+                top := push_bt(B_ARBNO, nd, c, 0, k, pend, top)
+                nd := &null
+                next
+            } else if kind = K_BAL then {
+                t := bal_end(s, len, c, c)
+                if t > 0 then {
+                    top := push_bt(B_BAL, nd, c, t, k, pend, top)
+                    c := t
+                    nd := &null
+                    next
+                }
+            } else if kind = K_FENCE then {
+                top := push_bt(B_ABORT, nd, c, 0, k, pend, top)
+                nd := &null
+                next
+            } else if kind = K_FENCEP then {
+                k := cont(C_FENCE, nd, top, k)
+                nd := nd.l
+                next
+            } else if kind = K_SUCCEED then {
+                top := push_bt(B_SUCCEED, nd, c, 0, k, pend, top)
+                nd := &null
+                next
+            } else if kind = K_ABORT then return M_ABORT
+            else if kind = K_CAT then {
+                k := cont(C_NODE, nd.r, 0, k)
+                nd := nd.l
+                next
+            } else if kind = K_ALT then {
+                top := push_bt(B_ALT, nd.r, c, 0, k, pend, top)
+                nd := nd.l
+                next
+            } else if kind = K_IMM then {
+                k := cont(C_IMM, nd, c, k)
+                nd := nd.l
+                next
+            } else if kind = K_ONM then {
+                k := cont(C_ONM, nd, c, k)
+                nd := nd.l
+                next
+            } else if kind = K_SETCUR then {
+                mkint(v, c)
+                assign(nd.a, v)
+                nd := &null
+                next
+            } else if kind = K_UNEVAL then {
+                if lookup_var(rt_curframe, nd.b, cv) = 0 then rt_error(160, nd.b)
+                deref(cv, v)
+                getpat(v, pv)
+                pp := patof(pv)
+                nd := pp.node
+                next
+            } else if kind = K_CALL then {
+                # the call may run Icon code and collect: record the state
+                st.node := nd
+                st.cont := k
+                st.pend := pend
+                st.top := top
+                r := do_call(nd, v)
+                if r = S_Ret then {
+                    if nd.n = (1 | 3) then {
+                        # a string-valued call: match its result
+                        getpat(v, pv)
+                        pp := patof(pv)
+                        nd := pp.node
+                    } else nd := &null
+                    next
+                }
+            }
+            # K_FAIL and the failures above fall through
+        }
+        # failure: resume the latest choice point
+        repeat {
+            if /top then return M_FAIL
+            b := top
+            top := b.nxt
+            k := b.cont
+            pend := b.pend
+            if b.kind = B_ALT then {
+                nd := b.node
+                c := b.cursor
+                break
+            }
+            if b.kind = B_ARB then {
+                if b.cursor + b.n <= len + 1 then {
+                    top := push_bt(B_ARB, b.node, b.cursor, b.n + 1, k, pend, top)
+                    c := b.cursor + b.n
+                    nd := &null
+                    break
+                }
+                next
+            }
+            if b.kind = B_ARBNO then {
+                # one more iteration of the repeated pattern
+                c := b.cursor
+                k := cont(C_ARBNO, b.node, c, k)
+                nd := b.node.l
+                break
+            }
+            if b.kind = B_BAL then {
+                t := bal_end(s, len, b.cursor, b.n)
+                if t > 0 then {
+                    top := push_bt(B_BAL, b.node, b.cursor, t, k, pend, top)
+                    c := t
+                    nd := &null
+                    break
+                }
+                next
+            }
+            if b.kind = B_BREAKX then {
+                cs := b.node.a.v
+                t := b.cursor + 1
+                while t <= len & csmember(cs, s[t - 1]) = 0 do t +:= 1
+                if t <= len then {
+                    top := push_bt(B_BREAKX, b.node, t, 0, k, pend, top)
+                    c := t
+                    nd := &null
+                    break
+                }
+                next
+            }
+            if b.kind = B_SUCCEED then {
+                top := push_bt(B_SUCCEED, b.node, b.cursor, 0, k, pend, top)
+                c := b.cursor
+                nd := &null
+                break
+            }
+            if b.kind = B_ABORT then return M_ABORT
+        }
+    }
+end
+
+# s ?? p: d[0] the subject (or its variable), d[1] the subject string,
+# d[2] the pattern, d[3] the state; w[0] the next start
+procedure .match_resume(res:*Desc, g:*Gen) : int32
+    local st:*PState, s:*byte, len:word, pp:*Pat, start:word, stop:word, r:word, cur:Desc
+    st := g.d[3].v
+    pp := g.d[2].v
+    # this match's state is reachable while it runs
+    st.prev := &null
+    if match_chain.dw = D_PState then st.prev := match_chain.v
+    mkptr(match_chain, D_PState, st)
+    k_subject := g.d[1]
+    s := g.d[1].v
+    len := g.d[1].dw
+    start := g.w[0]
+    r := M_FAIL
+    while start <= len + 1 do {
+        k_pos := start
+        r := match_at(st, s, len, pp.node, start, addr(stop))
+        if r ~= M_FAIL then break
+        start +:= 1
+    }
+    # unchain the state
+    if \st.prev then mkptr(match_chain, D_PState, st.prev) else match_chain := nulldesc
+    if r ~= M_OK then return S_Fail
+    # the next search starts where this match stopped (after an empty
+    # match, one further on: Unicon would produce it forever)
+    if stop > start then g.w[0] := stop else g.w[0] := start + 1
+    k_pos := stop
+    if isvar(g.d[0]) ~= 0 then substr_result(res, g.d[0], g.d[1], start, stop - start)
+    else mkstr(res, s + start - 1, stop - start)
+    return S_Susp
+end
+
+function .pattern_match raw
+    local sv:Desc, pv:Desc, p:Desc, g:*Gen, st:*PState
+    if marker_set = 0 then {
+        rt_add_marker(mark_matches)
+        marker_set := 1
+    }
+    deref(arg(nargs, argv, 0), sv)
+    if isqual(sv) = 0 then {
+        if rt_cnv_str(sv, sv) = 0 then rt_error(114, sv)
+    }
+    deref(arg(nargs, argv, 1), pv)
+    getpat(pv, p)
+    g := gen_new(match_resume)
+    if isvar(argv[0]) ~= 0 & isqual(argv[0]) = 0 then g.d[0] := argv[0] else g.d[0] := nulldesc
+    g.d[1] := sv
+    g.d[2] := p
+    st := rt_alloc_block(sizeof(PState))
+    st.title := T_PState
+    st.subj := sv
+    mkptr(g.d[3], D_PState, st)
+    g.w[0] := 1
+    if match_resume(res, g) = S_Susp then return gen_suspend(site, g)
+    return S_Fail
+end

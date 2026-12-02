@@ -1,0 +1,23 @@
+# -U
+# Unicon SQL databases through ODBC (tests/odbc.sh: a test driver over SQLite)
+procedure main()
+   local db, r, t, c
+   db := open("testdb", "o", "people", "scott", "tiger") | stop("no connection")
+   write(image(sql(db, "create table people (name varchar(40) primary key, age integer, height real)")))
+   write(sql(db, "insert into people values ('Ann', 31, 1.65)"))
+   sql(db, "insert into people values ('Bob', 42, 1.80)")
+   sql(db, "insert into people (name) values ('Cy')")
+   write(image(sql(db, "select * from people order by name")))
+   while r := fetch(db) do
+      write(r.name, " ", image(r.age), " ", image(r["height"]), " ", type(r), " ", fetch(db, "name"))
+   write(image(fetch(db)) | "no more rows")
+   sql(db, "select name, age from people where age > 35")
+   write(fetch(db).name)
+   every t := !dbtables(db) do write("table ", t.name, " ", t.type)
+   every c := !dbcolumns(db) do write("column ", c.colname, " ", c.typename, " ", c.nullable)
+   every c := !dbkeys(db) do write("key ", c.columnname, " ", c.sequencenumber)
+   write(dbproduct(db).name, " ", dbdriver(db).name, " ", dbdriver(db).dsn, " ", dblimits(db).maxrowsizelong)
+   write(image(sql(db, "select from nowhere")) | "bad sql fails")
+   close(db)
+   write(image(open("nosuchdsn", "o")) | "unknown DSN fails")
+end

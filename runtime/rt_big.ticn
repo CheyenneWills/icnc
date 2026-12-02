@@ -1,0 +1,333 @@
+#
+# rt_big.ticn -- large integers (T_Lrgint), using GMP, in typed Icon (see
+# compiler/sysgen.icn).
+#
+# Integers that overflow 64 bits are promoted to large integers; results
+# that fit are demoted again, as in Icon.  GMP's mpz_* names are macros
+# for its exported __gmpz_* functions; mpz_sgn and mpz_odd_p read the
+# mpz header (alloc, size, limbs) directly.
+#
+
+$include "rt_types.ticn"
+
+record .Mpz(alloc:int32, size:int32, limbs:*uword)
+record .Big(title:word, z:Mpz)
+
+external __gmp_set_memory_functions(*byte, *byte, *byte)
+external __gmpz_init(*Mpz)
+external __gmpz_clear(*Mpz)
+external __gmpz_init_set(*Mpz, *Mpz)
+external __gmpz_init_set_si(*Mpz, word)
+external __gmpz_init_set_d(*Mpz, double)
+external __gmpz_set(*Mpz, *Mpz)
+external __gmpz_set_si(*Mpz, word)
+external __gmpz_set_str(*Mpz, *byte, int32) : int32
+external __gmpz_get_si(*Mpz) : word
+external __gmpz_get_ui(*Mpz) : uword
+external __gmpz_get_str(*byte, int32, *Mpz) : *byte
+external __gmpz_fits_slong_p(*Mpz) : int32
+external __gmpz_fits_ulong_p(*Mpz) : int32
+external __gmpz_sizeinbase(*Mpz, int32) : uword
+external __gmpz_size(*Mpz) : uword
+external __gmpz_tstbit(*Mpz, uword) : int32
+external __gmpz_abs(*Mpz, *Mpz)
+external __gmpz_neg(*Mpz, *Mpz)
+external __gmpz_add(*Mpz, *Mpz, *Mpz)
+external __gmpz_sub(*Mpz, *Mpz, *Mpz)
+external __gmpz_mul(*Mpz, *Mpz, *Mpz)
+external __gmpz_tdiv_q(*Mpz, *Mpz, *Mpz)
+external __gmpz_tdiv_r(*Mpz, *Mpz, *Mpz)
+external __gmpz_cmp(*Mpz, *Mpz) : int32
+external __gmpz_cmp_si(*Mpz, word) : int32
+external __gmpz_pow_ui(*Mpz, *Mpz, uword)
+external __gmpz_mul_2exp(*Mpz, *Mpz, uword)
+external __gmpz_fdiv_q_2exp(*Mpz, *Mpz, uword)
+external __gmpz_and(*Mpz, *Mpz, *Mpz)
+external __gmpz_ior(*Mpz, *Mpz, *Mpz)
+external __gmpz_xor(*Mpz, *Mpz, *Mpz)
+external __gmpz_com(*Mpz, *Mpz)
+external strtod(*byte, *byte) : double
+external log(double) : double
+external snprintf(*byte, uword, *byte, ...) : int32
+external rt_strdup(*byte, word) : Desc
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+
+private sgn, oddp, view, newbig, bigres, zof
+
+$define OP_ADD 0
+$define OP_SUB 1
+$define OP_MUL 2
+$define OP_DIV 3
+$define OP_MOD 4
+$define OP_POW 5
+
+#---------------------------------------------------------------------------
+# GMP's memory comes from the collected heap (atomic: limbs hold no
+# pointers); it is never freed explicitly.
+#---------------------------------------------------------------------------
+
+procedure .gmp_alloc(n:uword) : *byte
+    return rt_alloc_atomic(n)
+end
+
+procedure .gmp_realloc(p:*byte, o:uword, n:uword) : *byte
+    local q:*byte
+    q := rt_alloc_atomic(n)
+    if o < n then memcpy(q, p, o) else memcpy(q, p, n)
+    return q
+end
+
+procedure .gmp_free(p:*byte, n:uword)
+end
+
+procedure .rt_init_big()
+    __gmp_set_memory_functions(gmp_alloc, gmp_realloc, gmp_free)
+end
+
+#---------------------------------------------------------------------------
+# Helpers.
+#---------------------------------------------------------------------------
+
+inline sgn, zof
+
+# mpz_sgn
+procedure .sgn(z:*Mpz) : word
+    if z.size < 0 then return -1
+    if z.size > 0 then return 1
+    return 0
+end
+
+# mpz_odd_p
+procedure .oddp(z:*Mpz) : word
+    if z.size ~= 0 & iand(z.limbs[0], 1) ~= 0 then return 1
+    return 0
+end
+
+# the mpz of a large integer descriptor
+procedure .zof(d:*Desc) : *Mpz
+    local b:*Big
+    b := d.v
+    return b.z
+end
+
+# a normalized descriptor for z: a small integer if it fits
+procedure .big_desc(z:*Mpz) : Desc
+    local b:*Big, r:Desc
+    if __gmpz_fits_slong_p(z) ~= 0 then {
+        mkint(r, __gmpz_get_si(z))
+        return r
+    }
+    b := rt_alloc_block(sizeof(Big))
+    b.title := T_Lrgint
+    __gmpz_init_set(b.z, z)
+    mkptr(r, D_Lrgint, b)
+    return r
+end
+
+# an integer or large integer into z
+procedure .big_get(d:*Desc, z:*Mpz)
+    if d.dw = D_Integer then __gmpz_set_si(z, d.v)
+    else __gmpz_set(z, zof(d))
+end
+
+# an operand as a read-only mpz: a large integer in place; a small one
+# loaded into the caller's temporary
+procedure .view(d:*Desc, tmp:*Mpz) : *Mpz
+    if d.dw = D_Integer then {
+        __gmpz_init_set_si(tmp, d.v)
+        return tmp
+    }
+    return zof(d)
+end
+
+# a fresh large integer to compute a result into
+procedure .newbig() : *Big
+    local b:*Big
+    b := rt_alloc_block(sizeof(Big))
+    b.title := T_Lrgint
+    __gmpz_init(b.z)
+    return b
+end
+
+# demoted to a small integer if it fits
+procedure .bigres(b:*Big) : Desc
+    local r:Desc
+    if __gmpz_fits_slong_p(b.z) ~= 0 then mkint(r, __gmpz_get_si(b.z))
+    else mkptr(r, D_Lrgint, b)
+    return r
+end
+
+#---------------------------------------------------------------------------
+# Conversions.
+#---------------------------------------------------------------------------
+
+# real ^ large integer, as Icon's bigpowri: the exponent's bits from the
+# most significant, squaring for each and multiplying for each one
+procedure .big_powri(a:double, y:*Desc) : double
+    local z:Mpz, r:double, i:word
+    __gmpz_init(z)
+    __gmpz_abs(z, zof(y))
+    if sgn(zof(y)) < 0 then {
+        if a = 0.0 then rt_error(204, &null)
+        a := 1.0 / a
+    }
+    r := 1.0
+    i := __gmpz_sizeinbase(z, 2)
+    while i > 0 do {
+        i -:= 1
+        r *:= r
+        if __gmpz_tstbit(z, i) ~= 0 then r *:= a
+    }
+    return r
+end
+
+procedure .big_to_real(d:*Desc) : double
+    local s:*byte, r:double
+    if __gmpz_sizeinbase(zof(d), 2) > 1024 then rt_error(204, d)    # beyond double range
+    # rounded to nearest (mpz_get_d truncates)
+    s := __gmpz_get_str(&null, 10, zof(d))
+    r := strtod(s, &null)
+    if r - r ~= 0.0 then rt_error(204, d)
+    return r
+end
+
+procedure .big_parse(digits:*byte, base:int32, neg:int32, out:*Desc) : int32
+    local z:Mpz
+    __gmpz_init(z)
+    if __gmpz_set_str(z, digits, base) ~= 0 then return 0
+    if neg ~= 0 then __gmpz_neg(z, z)
+    out[0] := big_desc(z)
+    return 1
+end
+
+procedure .big_tostr(d:*Desc) : Desc
+    local s:*byte, r:Desc
+    s := __gmpz_get_str(&null, 10, zof(d))
+    mkstr(r, s, strlen(s))
+    return r
+end
+
+# image(): very large integers are shown approximately, as in Icon
+procedure .big_image(d:*Desc) : Desc
+    local nbits:word, slen:word, top:Mpz, dlen:word, buf:[64]byte, x:double
+    nbits := __gmpz_sizeinbase(zof(d), 2)
+    slen := (nbits - 1) / 32
+    __gmpz_init(top)
+    __gmpz_abs(top, zof(d))
+    __gmpz_fdiv_q_2exp(top, top, slen * 32)
+    x := slen * 32 * 0.3010299956639812 + log(0.0 + __gmpz_get_ui(top)) * 0.4342944819032518 + 0.5
+    dlen := x
+    if dlen >= 30 then {
+        snprintf(buf, 64, "integer(~10^%ld)", dlen)
+        return rt_strdup(buf, strlen(buf))
+    }
+    return big_tostr(d)
+end
+
+procedure .big_from_real(r:double) : Desc
+    local z:Mpz
+    __gmpz_init_set_d(z, r)
+    return big_desc(z)
+end
+
+procedure .big_hash(d:*Desc) : uword
+    local h:uword
+    h := ixor(__gmpz_get_ui(zof(d)), __gmpz_size(zof(d)) * 16r9E3779B97F4A7C15)
+    return h * 16r9E3779B97F4A7C15
+end
+
+#---------------------------------------------------------------------------
+# Arithmetic.
+#---------------------------------------------------------------------------
+
+# op: OP_ADD ... OP_POW (the exponent must be a small nonnegative integer)
+procedure .big_arith(op:int32, a:*Desc, b:*Desc) : Desc
+    local tx:Mpz, ty:Mpz, x:*Mpz, y:*Mpz, r:*Big, e:uword
+    x := view(a, tx)
+    y := view(b, ty)
+    r := newbig()
+    if op = OP_ADD then __gmpz_add(r.z, x, y)
+    else if op = OP_SUB then __gmpz_sub(r.z, x, y)
+    else if op = OP_MUL then __gmpz_mul(r.z, x, y)
+    else if op = OP_DIV then {
+        if sgn(y) = 0 then rt_error(201, b)
+        __gmpz_tdiv_q(r.z, x, y)
+    } else if op = OP_MOD then {
+        if sgn(y) = 0 then rt_error(202, b)
+        __gmpz_tdiv_r(r.z, x, y)
+    } else if __gmpz_cmp_si(x, 1) = 0 then __gmpz_set_si(r.z, 1)
+    else if __gmpz_cmp_si(x, -1) = 0 then {
+        if oddp(y) ~= 0 then __gmpz_set_si(r.z, -1) else __gmpz_set_si(r.z, 1)
+    } else if sgn(x) = 0 then {
+        if sgn(y) < 0 then rt_error(204, &null)
+        if sgn(y) = 0 then __gmpz_set_si(r.z, 1) else __gmpz_set_si(r.z, 0)
+    } else if sgn(y) < 0 then __gmpz_set_si(r.z, 0)     # |x| >= 2 to a negative power
+    else {
+        if __gmpz_fits_ulong_p(y) = 0 then rt_error(203, &null)
+        e := __gmpz_get_ui(y)
+        # a cap on the exponent: huge powers overflow instead of exhausting memory
+        if e > 0 & unsigned_gt(__gmpz_sizeinbase(x, 2), unsigned_div(shift_left(1, 28), e)) then
+            rt_error(203, &null)
+        __gmpz_pow_ui(r.z, x, e)
+    }
+    return bigres(r)
+end
+
+procedure .big_neg(a:*Desc) : Desc
+    local t:Mpz, r:*Big
+    r := newbig()
+    __gmpz_neg(r.z, view(a, t))
+    return bigres(r)
+end
+
+procedure .big_abs(a:*Desc) : Desc
+    local t:Mpz, r:*Big
+    r := newbig()
+    __gmpz_abs(r.z, view(a, t))
+    return bigres(r)
+end
+
+procedure .big_shift(a:*Desc, n:word) : Desc
+    local t:Mpz, r:*Big
+    r := newbig()
+    if n >= 0 then __gmpz_mul_2exp(r.z, view(a, t), n)
+    else __gmpz_fdiv_q_2exp(r.z, view(a, t), -n)
+    return bigres(r)
+end
+
+# bitwise: 0 and, 1 or, 2 xor
+procedure .big_bitop(op:int32, a:*Desc, b:*Desc) : Desc
+    local tx:Mpz, ty:Mpz, x:*Mpz, y:*Mpz, r:*Big
+    x := view(a, tx)
+    y := view(b, ty)
+    r := newbig()
+    if op = 0 then __gmpz_and(r.z, x, y)
+    else if op = 1 then __gmpz_ior(r.z, x, y)
+    else __gmpz_xor(r.z, x, y)
+    return bigres(r)
+end
+
+procedure .big_com(a:*Desc) : Desc
+    local t:Mpz, r:*Big
+    r := newbig()
+    __gmpz_com(r.z, view(a, t))
+    return bigres(r)
+end
+
+procedure .big_cmp(a:*Desc, b:*Desc) : int32
+    local tx:Mpz, ty:Mpz, c:word
+    c := __gmpz_cmp(view(a, tx), view(b, ty))
+    if c < 0 then return -1
+    if c > 0 then return 1
+    return 0
+end
+
+# compiler support: an integer literal too large for 64 bits
+procedure .rt_biglit(res:*Desc, text:*Desc) : int32
+    local n:Desc
+    if cnv_num(text, n) = 0 then rt_error(101, text)
+    res[0] := n
+    return S_Ret
+end

@@ -1,0 +1,103 @@
+# -U
+# Unicon classes and reflection
+class Animal(name, sound)
+   method speak()
+      return name || " says " || sound
+   end
+   method rename(n)
+      name := n
+   end
+initially
+   /sound := "..."
+end
+
+class Dog : Animal(tricks)
+   method speak()
+      return self$Animal.speak() || "!"
+   end
+   method learn(t)
+      put(tricks, t)
+      return *tricks
+   end
+initially(n)
+   name := n; sound := "woof"
+   tricks := []
+end
+
+record point(x, y)
+
+procedure lister(a, b)
+   local c, d
+   static s1, s2
+   every writes(paramnames(&current), " "); write()
+   every writes(localnames(&current), " "); write()
+   every writes(staticnames(&current), " "); write()
+   every writes(localnames(&current, 1), " "); write()
+   write(keyword("line", &current), " ", keyword("file", &current))
+   write(keyword("line", &current, 1))
+   write(keyword("&level"))
+end
+
+procedure gen()
+   suspend 1 | 2 | 3
+end
+
+procedure main()
+   local a, d, m, c, r, R, e, n, p
+   a := Animal("cat", "meow")
+   d := Dog("rex")
+   write(a.speak())
+   write(d.speak())
+   d.learn("sit"); write(d.learn("roll"))
+   d.rename("max")
+   write(d.speak())
+   write(image(a), " ", type(d), " ", image(d))
+   write(classname(d), " ", classname(a))
+   write(classname(point(1, 2)) | "point is not an object")
+   every writes(!membernames(d), " "); write()
+   every writes(!membernames("Animal"), " "); write()
+   every writes(!methodnames(d), " "); write()
+   every writes(!methodnames(d, 1), " "); write()
+   every writes(!methodnames("Animal"), " "); write()
+   every writes(fieldnames(a), " "); write()
+   every writes(fieldnames(point(1, 2)), " "); write()
+   write(image(oprec(d)))
+   every writes(image(!methods(d)), " "); write()
+
+   # names of procedure activations
+   lister(1, 2)
+   every writes(paramnames(lister), " "); write()
+   every writes(staticnames(lister), " "); write()
+
+   # constructor
+   R := constructor("dyn", "u", "v")
+   r := R(10, 20)
+   write(image(r), " ", r.u + r.v, " ", type(r))
+   write(image(constructor("dyn", "u", "v")))
+
+   # cofail: the activator's activation fails
+   c := create {
+      write("in c")
+      cofail()
+      write("not reached")
+      }
+   if @c then write("c produced") else write("c failed")
+
+   e := create (n := @&source) & write("got ", n) & cofail(&main)
+   @e
+   (5 @ e) | write("e transmitted failure")
+
+   # keyword()
+   p := create (keyword("line", &main) | 0)
+   write(keyword("subject") === &subject)
+   "abc" ? { move(1); write(keyword("pos")) }
+   write(type(keyword("main")))
+
+   # structure()
+   L := [1, 2]
+   n := 0
+   every r := structure(&main) do if r === L then n +:= 1
+   write("found list: ", n)
+   every writes(gen(), " "); write()
+   every writes(globalnames(), " ") ; write()
+end

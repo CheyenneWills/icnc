@@ -1,0 +1,49 @@
+procedure main()
+   i := 0
+   while i < 5 do i +:= 1
+   write(i)
+   until i = 0 do i -:= 1
+   write(i)
+   repeat { i +:= 1; if i > 3 then break }
+   write(i)
+   every j := 1 to 10 do { if j % 2 = 0 then next; writes(j, " ") }
+   write()
+   every writes(1 | 2 | 3, " "); write()
+   every writes((1 to 3) * (10 | 20), " "); write()
+   every writes((1 to 10) \ 3, " "); write()
+   every writes(|"x" \ 4); write()
+   x := 5
+   write(case x of { 1: "one"; 5: "five"; default: "other" })
+   write(case "b" of { "a" | "b": "a or b"; default: "other" })
+   write(case 99 of { 1: "one"; default: "dflt" })
+   write(if x > 3 then "big" else "small")
+   write(\x, " ", /y, " ", image(/x) | "fail")
+   y := (1 < 0) | 7
+   write(y)
+   z := 1 & 2 & 3
+   write(z)
+   every k := 1 to 3 do
+      every l := 1 to k do
+         writes(k, ":", l, " ")
+   write()
+   write(f(3) | "f failed")
+   r := (every 1 to 3)
+   write(image(r) | "every failed")
+   L := []
+   every put(L, 1 to 5)
+   s := 0
+   every s +:= !L
+   write(s)
+   write((2, 3, 4))
+   write(2(10, 20, 30))
+   write(-1(10, 20, 30))
+   n := 0
+   every n := !"abc" do writes(n)
+   write()
+   write(not &fail)
+   write(1 to 3 by 1 = 2)
+end
+procedure f(n)
+   if n > 2 then fail
+   return n
+end

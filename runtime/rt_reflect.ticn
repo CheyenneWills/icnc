@@ -1,0 +1,571 @@
+#
+# rt_reflect.ticn -- Unicon's reflection, in typed Icon (see
+# compiler/sysgen.icn): classes and objects, procedure and co-expression
+# names, keyword(), structure(), constructor(), istate(), cofail().
+#
+# Unicon's class translator makes class C a record C__state (with __s,
+# the object itself, and __m, the methods vector), a record C__methods,
+# a global C__oprec holding the methods vector, and procedures C_m for
+# the methods; these functions read that layout, as Unicon's do.
+#
+
+$include "rt_types.ticn"
+
+external rt_setprog(*Prog)
+
+$define P_Icon   0
+$define P_Record 2
+$define D_Table  16rB00000000000000C
+$define D_Coexpr 16rB000000000000012
+
+external k_current : *CoExpr
+external k_main : *CoExpr
+external k_level : word
+external rt_curframe : *Frame
+external rt_kv_subject : Desc
+external rt_kv_pos : Desc
+external rt_kv_random : Desc
+external rt_kv_trace : Desc
+external rt_kv_error : Desc
+external rt_kv_dump : Desc
+external rt_kv_progname : Desc
+external rt_keyword(int32, *Desc) : int32
+external rt_kwgen(int32, *Desc, *Desc) : int32
+external rt_event_keyword(*byte, *Desc) : int32
+external rt_gc_walk(*byte, *byte)
+external rt_cname(*Desc) : *byte
+external rt_strdup(*byte, word) : Desc
+external calloc(uword, uword) : *byte
+external malloc(uword) : *byte
+external strcmp(*byte, *byte) : int32
+external snprintf(*byte, uword, *byte, ...) : int32
+external strncmp(*byte, *byte, uword) : int32
+external get_int(*Desc) : word
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external gen_suspend(*Desc, *Gen) : int32
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+record .StaticVar(name:Desc, var:*Desc)
+
+global dynrecs:**Proc, ndynrecs:word, capdynrecs:word    # constructor()'s records
+
+private streq, memfind, gen_list, getrec, find_global, class_methods, ce_frame, names_of
+private kwid, cstr3
+
+procedure .cstr3(d:*Desc, s:*byte)
+    d[0] := rt_strdup(s, strlen(s))
+end
+
+# string d equals s[1:n+1]
+procedure .streq(d:*Desc, s:*byte, n:word) : int32
+    if d.dw = n & memcmp(d.v, s, n) = 0 then return 1
+    return 0
+end
+
+# the first occurrence of n in h[1:hn+1], or null
+procedure .memfind(h:*byte, hn:word, n:*byte) : *byte
+    local nn:word, i:word
+    nn := strlen(n)
+    i := 0
+    while i + nn <= hn do {
+        if memcmp(h + i, n, nn) = 0 then return h + i
+        i +:= 1
+    }
+    return &null
+end
+
+# results of a generator built-in, produced from a list
+procedure .list_resume(res:*Desc, g:*Gen) : int32
+    local l:*List
+    l := g.d[0].v
+    if g.w[0] > l.size then return S_Fail
+    res[0] := list_elem(l, g.w[0])
+    g.w[0] +:= 1
+    return S_Susp
+end
+
+procedure .gen_list(res:*Desc, site:*Desc, l:*List) : int32
+    local g:*Gen
+    if l.size = 0 then return S_Fail
+    g := gen_new(list_resume)
+    mkptr(g.d[0], D_List, l)
+    g.w[0] := 1
+    list_resume(res, g)
+    return gen_suspend(site, g)
+end
+
+procedure .getrec(d:*Desc) : *Record
+    if isqual(d) ~= 0 | dtype(d) ~= T_Record then rt_error(107, d)
+    return d.v
+end
+
+#---------------------------------------------------------------------------
+# Classes.
+#---------------------------------------------------------------------------
+
+function .classname
+    local r:*Desc, nm:*Desc, s:*byte, e:*byte
+    r := arg(nargs, argv, 0)
+    if isqual(r) ~= 0 | dtype(r) ~= T_Record then return S_Fail
+    nm := (getrec(r)).rt.name
+    s := nm.v
+    if /memfind(s, nm.dw, "__") then return S_Fail
+    e := memfind(s, nm.dw, "__state")
+    if /e | e = s then return S_Fail
+    mkstr(res, s, e - s)
+    return S_Ret
+end
+
+procedure .find_global(name:*byte, n:word) : *Desc
+    local i:word
+    every i := 0 to icn_nglobals - 1 do
+        if strlen(icn_globals[i].name) = n & memcmp(icn_globals[i].name, name, n) = 0 then
+            return icn_globals[i].var
+    return &null
+end
+
+function .membernames
+    local r:*Desc, l:*List, b:[512]byte, n:word, g:*Desc, p:*Proc, rt:*RecType, j:word
+    local rec:*Record
+    r := arg(nargs, argv, 0)
+    l := list_new(0, &null)
+    if isqual(r) ~= 0 then {
+        n := snprintf(b, 512, "%.*s__state", r.dw, r.v)
+        g := find_global(b, n)
+        if /g then return S_Fail
+        if isqual(g) ~= 0 | dtype(g) ~= T_Proc then rt_error(131, g)
+        p := g.v
+        if p.kind ~= P_Record then rt_error(131, g)
+        rt := p.rec
+        j := 0
+        if j < rt.nfields & streq(rt.fnames[j], "__s", 3) ~= 0 then j +:= 1
+        if j < rt.nfields & streq(rt.fnames[j], "__m", 3) ~= 0 then j +:= 1
+        while j < rt.nfields do {
+            list_put(l, rt.fnames[j])
+            j +:= 1
+        }
+    } else {
+        rec := getrec(r)
+        every j := 0 to rec.rt.nfields - 1 do list_put(l, rec.rt.fnames[j])
+    }
+    mkptr(res, D_List, l)
+    return S_Ret
+end
+
+# the procedures that are methods of the class named by r (an object or
+# a class name); names: produce names (cooked: without the class prefix)
+procedure .class_methods(r:*Desc, names:word, cooked:word) : *List
+    local s:*byte, len:word, clen:word, fromrec:word, nm:*Desc, e:*byte, l:*List, i:word
+    local g:*Desc, pn:*byte, pl:word, skip:word, v:Desc
+    fromrec := 0
+    if isqual(r) = 0 & dtype(r) = T_Record then {
+        nm := (getrec(r)).rt.name
+        s := nm.v
+        e := memfind(s, nm.dw, "__state")
+        if /e then rt_error(107, r)
+        clen := e - s
+        len := clen + 1                           # "C_"
+        fromrec := 1
+    } else if isqual(r) ~= 0 then {
+        s := r.v
+        clen := r.dw
+        len := clen
+    } else rt_error(107, r)
+    l := list_new(0, &null)
+    every i := 0 to icn_nglobals - 1 do {
+        g := icn_globals[i].var
+        if g.dw ~= D_Proc then next
+        pn := icn_globals[i].name
+        pl := strlen(pn)
+        if fromrec ~= 0 then {
+            if strncmp(pn, s, len) ~= 0 then next
+        } else if pl <= len | strncmp(pn, s, len) ~= 0 | pn[len] ~= 95 then next      # _
+        if strcmp(pn + clen, "__state") = 0 | strcmp(pn + clen, "__methods") = 0 then next
+        if names ~= 0 then {
+            if fromrec ~= 0 then skip := len else skip := len + 1
+            if cooked ~= 0 then mkstr(v, pn + skip, pl - skip)
+            else mkstr(v, pn, pl)
+        } else v := g
+        list_put(l, v)
+    }
+    return l
+end
+
+function .methodnames
+    local cooked:word
+    cooked := 0
+    if nullarg(nargs, argv, 1) = 0 & not (argv[1].dw = D_Integer & argv[1].v = 0) then cooked := 1
+    mkptr(res, D_List, class_methods(arg(nargs, argv, 0), 1, cooked))
+    return S_Ret
+end
+
+function .methods
+    mkptr(res, D_List, class_methods(arg(nargs, argv, 0), 0, 0))
+    return S_Ret
+end
+
+function .oprec
+    local r:*Desc, s:*byte, len:word, nm:*Desc, e:*byte, i:word, gn:*byte
+    r := arg(nargs, argv, 0)
+    if isqual(r) = 0 & dtype(r) = T_Record then {
+        nm := (getrec(r)).rt.name
+        s := nm.v
+        e := memfind(s, nm.dw, "__state")
+        if \e then len := e - s else len := nm.dw
+    } else if isqual(r) ~= 0 then {
+        s := r.v
+        len := r.dw
+    } else rt_error(103, r)
+    every i := 0 to icn_nglobals - 1 do {
+        gn := icn_globals[i].name
+        if strncmp(s, gn, len) = 0 & strncmp(gn + len, "__oprec", 7) = 0 then {
+            mkptr(res, D_Var, icn_globals[i].var)
+            return S_Ret
+        }
+    }
+    return S_Fail
+end
+
+# constructor(s, field...): a record constructor made at run time; the
+# same name and fields give the same constructor.  Permanent: outside the
+# collected heap.
+function .constructor
+    local s:Desc, nf:word, i:word, j:word, p:*Proc, rt:*RecType, same:word, fn:*Desc
+    local c:*byte, nm:*byte, np:**Proc
+    if rt_cnv_str(arg(nargs, argv, 0), s) = 0 then rt_error(103, arg(nargs, argv, 0))
+    nf := 0
+    if nargs > 1 then nf := nargs - 1
+    every i := 1 to nf do if isqual(argv[i]) = 0 then rt_error(103, argv[i])
+    every i := 0 to ndynrecs - 1 do {
+        rt := dynrecs[i].rec
+        if rt.nfields ~= nf | streq(rt.name, s.v, s.dw) = 0 then next
+        same := 1
+        every j := 0 to nf - 1 do
+            if streq(rt.fnames[j], argv[j + 1].v, argv[j + 1].dw) = 0 then same := 0
+        if same ~= 0 then {
+            mkptr(res, D_Proc, dynrecs[i])
+            return S_Ret
+        }
+    }
+    rt := calloc(1, sizeof(RecType))
+    p := calloc(1, sizeof(Proc))
+    fn := calloc(nf + 1, sizeof(Desc))
+    every i := 0 to nf - 1 do {
+        c := malloc(argv[i + 1].dw + 1)
+        memcpy(c, argv[i + 1].v, argv[i + 1].dw)
+        mkstr(fn[i], c, argv[i + 1].dw)
+    }
+    nm := malloc(s.dw + 1)
+    memcpy(nm, s.v, s.dw)
+    rt.nfields := nf
+    rt.ctor := p
+    mkstr(rt.name, nm, s.dw)
+    rt.fnames := fn
+    p.title := T_Proc
+    p.kind := P_Record
+    p.nparam := nf
+    p.rec := rt
+    p.name := rt.name
+    if ndynrecs = capdynrecs then {
+        capdynrecs := capdynrecs * 2 + 8
+        np := malloc(capdynrecs * WordSize)
+        if ndynrecs > 0 then memcpy(np, dynrecs, ndynrecs * WordSize)
+        dynrecs := np
+    }
+    dynrecs[ndynrecs] := p
+    ndynrecs +:= 1
+    mkptr(res, D_Proc, p)
+    return S_Ret
+end
+
+function .fieldnames
+    local r:*Record, l:*List, i:word
+    r := getrec(arg(nargs, argv, 0))
+    l := list_new(0, &null)
+    every i := 0 to r.rt.nfields - 1 do list_put(l, r.rt.fnames[i])
+    return gen_list(res, site, l)
+end
+
+#---------------------------------------------------------------------------
+# Procedure activations: the frame i levels up in co-expression ce.
+#---------------------------------------------------------------------------
+
+procedure .ce_frame(ce:*Desc, dflt:*CoExpr, i:word) : *Frame
+    local c:*CoExpr, f:*Frame, d:Desc
+    c := dflt
+    if ce.dw ~= D_Null then {
+        if isqual(ce) ~= 0 | dtype(ce) ~= T_Coexpr then rt_error(118, ce)
+        c := ce.v
+    }
+    if c = k_current then f := rt_curframe else f := c.cur
+    while \f & /f.proc do f := f.caller
+    if i < 0 then {
+        mkint(d, i)
+        rt_error(205, d)
+    }
+    while \f & i > 0 do {
+        i -:= 1
+        f := f.caller
+        while \f & /f.proc do f := f.caller
+    }
+    return f
+end
+
+$define N_Local  0
+$define N_Static 1
+$define N_Param  2
+
+procedure .names_of(res:*Desc, nargs:int32, argv:*Desc, site:*Desc, which:word, dflt:*CoExpr) : int32
+    local ce:*Desc, p:*Proc, i:word, f:*Frame, l:*List, np:word, j:word, sv:*StaticVar
+    ce := arg(nargs, argv, 0)
+    if isqual(ce) = 0 & dtype(ce) = T_Proc then {
+        p := ce.v
+        if p.kind ~= P_Icon then {
+            if which = N_Static then rt_error(118, ce)
+            return S_Fail
+        }
+    } else {
+        if ce.dw ~= D_Null & (isqual(ce) ~= 0 | dtype(ce) ~= T_Coexpr) then rt_error(118, ce)
+        i := 0
+        if nullarg(nargs, argv, 1) = 0 then i := get_int(argv[1])
+        f := ce_frame(ce, dflt, i)
+        if /f then return S_Fail
+        p := f.proc
+    }
+    l := list_new(0, &null)
+    np := p.nparam
+    if np < 0 then np := -np
+    if which = N_Param then {
+        j := 0
+        while j < np & j < p.nlocals do {
+            list_put(l, p.lnames[j])
+            j +:= 1
+        }
+    } else if which = N_Local then every j := np to p.nlocals - 1 do list_put(l, p.lnames[j])
+    else {
+        sv := p.statics
+        every j := 0 to p.nstatics - 1 do list_put(l, sv[j].name)
+    }
+    return gen_list(res, site, l)
+end
+
+function .localnames
+    return names_of(res, nargs, argv, site, N_Local, k_current)
+end
+
+function .staticnames
+    return names_of(res, nargs, argv, site, N_Static, k_current)
+end
+
+function .paramnames
+    return names_of(res, nargs, argv, site, N_Param, k_main)
+end
+
+function .globalnames
+    local ce:*Desc, l:*List, i:word, s:Desc
+    ce := arg(nargs, argv, 0)
+    if ce.dw ~= D_Null & (isqual(ce) ~= 0 | dtype(ce) ~= T_Coexpr) then rt_error(118, ce)
+    l := list_new(0, &null)
+    every i := 0 to icn_nglobals - 1 do {
+        mkstr(s, icn_globals[i].name, strlen(icn_globals[i].name))
+        list_put(l, s)
+    }
+    return gen_list(res, site, l)
+end
+
+#---------------------------------------------------------------------------
+# keyword(name, ce, i): a keyword's value in co-expression ce (or i
+# procedure levels up there, for &line, &file and &level)
+#---------------------------------------------------------------------------
+
+# the compiler's id of a value keyword (see KEYWORDS in icnc.icn), or -1
+procedure .kwid(k:*byte) : word
+    if strcmp(k, "null") = 0 then return 0
+    if strcmp(k, "fail") = 0 then return 1
+    if strcmp(k, "cset") = 0 then return 2
+    if strcmp(k, "ascii") = 0 then return 3
+    if strcmp(k, "letters") = 0 then return 4
+    if strcmp(k, "ucase") = 0 then return 5
+    if strcmp(k, "lcase") = 0 then return 6
+    if strcmp(k, "digits") = 0 then return 7
+    if strcmp(k, "input") = 0 then return 8
+    if strcmp(k, "output") = 0 then return 9
+    if strcmp(k, "errout") = 0 then return 10
+    if strcmp(k, "e") = 0 then return 11
+    if strcmp(k, "pi") = 0 then return 12
+    if strcmp(k, "phi") = 0 then return 13
+    if strcmp(k, "time") = 0 then return 14
+    if strcmp(k, "clock") = 0 then return 15
+    if strcmp(k, "date") = 0 then return 16
+    if strcmp(k, "version") = 0 then return 17
+    if strcmp(k, "main") = 0 then return 18
+    if strcmp(k, "current") = 0 then return 19
+    if strcmp(k, "source") = 0 then return 20
+    if strcmp(k, "dateline") = 0 then return 23
+    if strcmp(k, "host") = 0 then return 26
+    if strcmp(k, "errornumber") = 0 then return 28
+    if strcmp(k, "errortext") = 0 then return 29
+    if strcmp(k, "errorvalue") = 0 then return 30
+    if strcmp(k, "interval") = 0 then return 35
+    if strcmp(k, "col") = 0 | strcmp(k, "row") = 0 | strcmp(k, "x") = 0 | strcmp(k, "y") = 0 then
+        return 36
+    if strcmp(k, "control") = 0 | strcmp(k, "meta") = 0 | strcmp(k, "shift") = 0 |
+        strcmp(k, "window") = 0 then return 37
+    if strcmp(k, "errno") = 0 then return 38
+    if strcmp(k, "now") = 0 then return 39
+    return -1
+end
+
+function .keyword
+    local kn:*byte, ce:*Desc, i:word, p:*Proc, f:*Frame, lv:word, g:*Frame, id:word
+    local c:*CoExpr, old:*Prog, r:int32, t:Desc
+    if nargs > 1 & isqual(argv[1]) = 0 & dtype(argv[1]) = T_Coexpr &
+            (c := argv[1].v).prog ~= rt_curprog then {
+        # keyword(s, C): the keyword of the program C belongs to (load())
+        old := rt_curprog
+        rt_setprog(c.prog)
+        r := f_keyword(res, nargs, argv, site)
+        if r = S_Ret then {
+            deref(res, t)                  # its value, read while it is running
+            res[0] := t
+        }
+        rt_setprog(old)
+        return r
+    }
+    kn := rt_cname(arg(nargs, argv, 0))
+    if kn[0] = 38 then kn +:= 1                       # &
+    ce := arg(nargs, argv, 1)
+    i := 0
+    if nullarg(nargs, argv, 2) = 0 then i := get_int(argv[2])
+    if isqual(ce) = 0 & dtype(ce) = T_Proc then {
+        p := ce.v
+        if p.kind ~= P_Icon then return S_Fail
+        if strcmp(kn, "file") = 0 then {
+            if \p.file then cstr3(res, p.file) else cstr3(res, "")
+            return S_Ret
+        }
+        return S_Fail
+    }
+    if ce.dw ~= D_Null & (isqual(ce) ~= 0 | dtype(ce) ~= T_Coexpr) then rt_error(118, ce)
+    if strcmp(kn, "level") = 0 then {
+        if ce.dw = D_Null | ce.v = k_current then mkint(res, k_level)
+        else {
+            lv := 0
+            g := ce_frame(ce, k_current, 0)
+            while \g do {
+                if \g.proc then lv +:= 1
+                g := g.caller
+            }
+            mkint(res, lv)
+        }
+        return S_Ret
+    }
+    if strcmp(kn, "line") = 0 | strcmp(kn, "file") = 0 then {
+        f := ce_frame(ce, k_current, i)
+        if /f then return S_Fail
+        if strcmp(kn, "line") = 0 then mkint(res, f.line)
+        else if \f.proc.file then cstr3(res, f.proc.file)
+        else cstr3(res, "")
+        return S_Ret
+    }
+    if strcmp(kn, "subject") = 0 then res[0] := rt_kv_subject
+    else if strcmp(kn, "pos") = 0 then res[0] := rt_kv_pos
+    else if strcmp(kn, "random") = 0 then res[0] := rt_kv_random
+    else if strcmp(kn, "trace") = 0 then res[0] := rt_kv_trace
+    else if strcmp(kn, "error") = 0 then res[0] := rt_kv_error
+    else if strcmp(kn, "dump") = 0 then res[0] := rt_kv_dump
+    else if strcmp(kn, "progname") = 0 then res[0] := rt_kv_progname
+    else if strcmp(kn, "column") = 0 then mkint(res, 0)
+    else if strcmp(kn, "eventsource") = 0 | strcmp(kn, "eventcode") = 0 |
+              strcmp(kn, "eventvalue") = 0 then return rt_event_keyword(kn, res)
+    else if strcmp(kn, "features") = 0 then return rt_kwgen(0, res, site)
+    else if strcmp(kn, "collections") = 0 then return rt_kwgen(1, res, site)
+    else if strcmp(kn, "regions") = 0 then return rt_kwgen(2, res, site)
+    else if strcmp(kn, "storage") = 0 then return rt_kwgen(3, res, site)
+    else if strcmp(kn, "allocated") = 0 then return rt_kwgen(4, res, site)
+    else {
+        id := kwid(kn)
+        if id < 0 then return S_Fail
+        return rt_keyword(id, res)
+    }
+    return S_Ret
+end
+
+# a keyword's value by name ("&letters"): for unevaluated pattern arguments
+procedure .rt_keyword_named(name:*Desc, res:*Desc) : int32
+    local site:Desc
+    site := nulldesc
+    if f_keyword(res, 1, name, site) = S_Fail then return 0
+    deref(res, res)
+    return 1
+end
+
+#---------------------------------------------------------------------------
+# structure(ce): the lists, sets, tables and records in the heap
+#---------------------------------------------------------------------------
+
+procedure .collect_struct(obj:*byte, out:*List)
+    local t:word, w:*word, d:Desc
+    if obj = out then return
+    w := obj
+    t := w[0]
+    if t = T_List then mkptr(d, D_List, obj)
+    else if t = T_Set then mkptr(d, D_Set, obj)
+    else if t = T_Table then mkptr(d, D_Table, obj)
+    else if t = T_Record then mkptr(d, D_Record, obj)
+    else return
+    list_put(out, d)
+end
+
+function .structure
+    local x:*Desc, l:*List, tmp:*List, i:word, d:*Desc
+    x := arg(nargs, argv, 0)
+    if isqual(x) ~= 0 | dtype(x) ~= T_Coexpr then rt_error(118, x)
+    l := list_new(0, &null)
+    # the walk sees blocks allocated while it runs: take a snapshot first
+    tmp := list_new(0, &null)
+    rt_gc_walk(collect_struct, tmp)
+    every i := 1 to tmp.size do {
+        d := list_elem(tmp, i)
+        if d.v ~= l then list_put(l, d)
+    }
+    return gen_list(res, site, l)
+end
+
+# istate(ce, attrib): the interpreter state of a co-expression; icnc has
+# no interpreter, so only the attributes with a meaning here exist
+function .istate
+    local a:*byte, ce:*Desc, c:*CoExpr, lv:word, f:*Frame
+    a := rt_cname(arg(nargs, argv, 1))
+    ce := arg(nargs, argv, 0)
+    if ce.dw = D_Null then return S_Fail
+    if isqual(ce) ~= 0 | dtype(ce) ~= T_Coexpr then rt_error(118, ce)
+    c := ce.v
+    if strcmp(a, "count") = 0 then {
+        mkint(res, c.size)
+        return S_Ret
+    }
+    if strcmp(a, "ilevel") = 0 then {
+        lv := 0
+        if c = k_current then f := rt_curframe else f := c.cur
+        while \f do {
+            if \f.proc then lv +:= 1
+            f := f.caller
+        }
+        mkint(res, lv)
+        return S_Ret
+    }
+    return S_Fail
+end
+
+# cofail(ce): activate ce with failure instead of a value.  The transfer
+# happens in rt_invoke (rt_cofail_call); this entry is reached only by a
+# direct call, which cannot transfer control.
+function .cofail
+    rt_error(500, &null)
+end

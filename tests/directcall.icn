@@ -1,0 +1,35 @@
+# the direct call path and everything that must still take the generic one
+record rec(a, b)
+procedure two(a, b)
+   return image(a) || "," || image(b)
+end
+procedure other(a, b)
+   return "other:" || image(a) || image(b)
+end
+procedure va(a, b[])
+   return a || ":" || *b
+end
+procedure gen(n)
+   suspend 1 to n
+end
+procedure count(x)
+   x +:= 1                      # changes only the callee's copy
+   return x
+end
+procedure main()
+   write(two(1, 2), " ", two(1), " ", two(1, 2, 3))     # exact, fewer, more
+   write(va(1), " ", va(1, 2, 3))
+   L := [10, 20]; s := "hello"; T := table(0); T["k"] := 5
+   "scan" ? { move(2); write(two(L[2], s[2]), " ", two(&pos, T["k"])) }
+   y := 7; write(count(y), " ", y, " ", count(L[1]), " ", L[1])
+   every writes(gen(3) * 2, " "); write()
+   write(gen(5) \ 2, " ", (every gen(4)) | "done")
+   two := other; write(two(3, 4))
+   two := write; two("now write itself")
+   two := rec; write(type(two(1, 2)), " ", two(1, 2).b)
+   two := 2; write(two("a", "b", "c") | "two(...) failed")
+   &trace := 2
+   write(count(41))
+   &trace := 0
+   write(count(1))
+end

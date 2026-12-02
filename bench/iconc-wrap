@@ -1,0 +1,3 @@
+#!/bin/sh
+# iconc's generated C needs pre-C23 semantics with current gcc
+exec iconc -p "-std=gnu11 -w -O2" "$@"

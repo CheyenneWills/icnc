@@ -1,0 +1,563 @@
+#
+# rt_fn2.ticn -- more built-in functions, in typed Icon (see
+# compiler/sysgen.icn): detab, entab, variable, name, function, display,
+# runerr, errorclear, rename, seek, where.
+#
+
+$include "rt_types.ticn"
+
+external rt_setprog(*Prog)
+
+$define T_Tvkywd_ 22
+$define Fs_Write 2
+$define Fs_Dir   8r2000
+$define D_Table  16rB00000000000000C
+$define D_Coexpr 16rB000000000000012
+$define SEEK_SET 0
+$define SEEK_END 2
+
+external k_current : *CoExpr
+external rt_curframe : *Frame
+external rt_errnum : int32
+external rt_haserrval : int32
+external stdout : *byte
+external stderr : *byte
+external fflush(*byte) : int32
+external fprintf(*byte, *byte, ...) : int32
+external snprintf(*byte, uword, *byte, ...) : int32
+external strcmp(*byte, *byte) : int32
+external rename(*byte, *byte) : int32
+external fseek(*byte, word, int32) : int32
+external ftell(*byte) : word
+external malloc(uword) : *byte
+external free(*byte)
+external rt_strbuf(word) : *byte
+external rt_strdup(*byte, word) : Desc
+external rt_image(*Desc) : Desc
+external rt_outstr(*byte, *Desc)
+external rt_outimage(*byte, *Desc, int32)
+external rt_cname(*Desc) : *byte
+external rt_gc_base(*byte) : *word
+external rt_gc_find_list(*Lelem) : *List
+external rt_builtin_table(int32) : *Proc
+external rt_kv_subject : Desc
+external rt_kv_pos : Desc
+external rt_kv_random : Desc
+external rt_kv_trace : Desc
+external rt_kv_error : Desc
+external rt_kv_dump : Desc
+external rt_kv_progname : Desc
+external get_int(*Desc) : word
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external isvar(*Desc) : int32
+external gen_suspend(*Desc, *Gen) : int32
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+record .StaticVar(name:Desc, var:*Desc)
+
+private nxttab, tabstops, eqname, catstr, catdesc, cstr2, isprint
+
+procedure .isprint(c:word) : int32
+    if c >= 32 & c < 127 then return 1
+    return 0
+end
+
+procedure .cstr2(d:*Desc, s:*byte)
+    d[0] := rt_strdup(s, strlen(s))
+end
+
+#---------------------------------------------------------------------------
+# detab, entab (from the Icon runtime, fstr.r).  t holds the tab stops:
+# t[0] the next, t[1] the end; t[2] last, t[3] interval.
+#---------------------------------------------------------------------------
+
+procedure .nxttab(col:*word, t:**word)
+    local tablst:*word, endlst:*word, last:*word, interval:*word, lw:*word
+    lw := t
+    while t[0] < t[1] & col[0] >= t[0][0] do {
+        t[0] +:= WordSize
+        if t[0] = t[1] then lw[3] := t[0][-1] - lw[2]
+        else lw[2] := t[0][-1]
+    }
+    if t[0] >= t[1] then col[0] := col[0] + lw[3] - (col[0] - lw[2]) % lw[3]
+    else col[0] := t[0][0]
+end
+
+# the tab stops given after the string, checked
+procedure .tabstops(nargs:int32, argv:*Desc, n:*word) : *word
+    local t:*word, j:word
+    n[0] := 0
+    if nargs > 1 then n[0] := nargs - 1
+    t := rt_alloc_atomic(WordSize * (n[0] + 1))
+    every j := 0 to n[0] - 1 do {
+        t[j] := get_int(argv[j + 1])
+        if j > 0 & t[j] <= t[j - 1] then rt_error(210, argv[j + 1])
+    }
+    if n[0] > 0 & t[0] <= 1 then rt_error(210, argv[1])
+    return t
+end
+
+function .detab
+    local s:Desc, n:word, stops:*word, st:[4]*word, col:word, target:word, cap:word, len:word
+    local out:*byte, no:*byte, k:word, c:word, p:*byte
+    s := get_str(arg(nargs, argv, 0))
+    stops := tabstops(nargs, argv, addr(n))
+    st[0] := stops
+    st[1] := stops + n * WordSize
+    st[2] := 1                        # last
+    st[3] := 8                        # interval
+    col := 1
+    cap := s.dw * 8 + 8
+    len := 0
+    out := rt_strbuf(cap)
+    p := s.v
+    every k := 0 to s.dw - 1 do {
+        c := p[k]
+        if len + 1 >= cap then {
+            no := rt_strbuf(cap * 2)
+            memcpy(no, out, len)
+            out := no
+            cap *:= 2
+        }
+        if c = 8 then {                        # \b
+            out[len] := c
+            len +:= 1
+            col -:= 1
+            st[0] := stops
+            st[2] := 1
+        } else if c = (10 | 13) then {
+            out[len] := c
+            len +:= 1
+            col := 1
+            st[0] := stops
+            st[2] := 1
+        } else if c = 9 then {
+            target := col
+            nxttab(addr(target), st)
+            while col < target do {
+                if len + 1 >= cap then {
+                    no := rt_strbuf(cap * 2)
+                    memcpy(no, out, len)
+                    out := no
+                    cap *:= 2
+                }
+                out[len] := 32
+                len +:= 1
+                col +:= 1
+            }
+        } else {
+            out[len] := c
+            len +:= 1
+            if isprint(c) ~= 0 then col +:= 1
+        }
+    }
+    mkstr(res, out, len)
+    return S_Ret
+end
+
+function .entab
+    local s:Desc, n:word, stops:*word, st:[4]*word, col:word, target:word, nt:word, nt1:word
+    local buf:*byte, out:*byte, inp:*byte, iend:*byte, c:word
+    s := get_str(arg(nargs, argv, 0))
+    stops := tabstops(nargs, argv, addr(n))
+    st[0] := stops
+    st[1] := stops + n * WordSize
+    st[2] := 1
+    st[3] := 8
+    col := 1
+    buf := rt_strbuf(s.dw)
+    out := buf
+    inp := s.v
+    iend := inp + s.dw
+    while inp < iend do {
+        c := inp[0]
+        out[0] := c
+        out +:= 1
+        inp +:= 1
+        if c = 8 then {
+            col -:= 1
+            st[0] := stops
+            st[2] := 1
+        } else if c = (10 | 13) then {
+            col := 1
+            st[0] := stops
+            st[2] := 1
+        } else if c = 9 then nxttab(addr(col), st)
+        else if c = 32 then {
+            target := col + 1
+            while inp < iend & inp[0] = 32 do {
+                target +:= 1
+                inp +:= 1
+            }
+            if target - col > 1 then {
+                nt := col
+                nxttab(addr(nt), st)
+                if nt = col + 1 then {
+                    nt1 := nt
+                    nxttab(addr(nt1), st)
+                    if nt1 > target then {
+                        col +:= 1
+                        nt := nt1
+                    } else out -:= 1
+                } else out -:= 1
+                while nt <= target do {
+                    out[0] := 9
+                    out +:= 1
+                    col := nt
+                    nxttab(addr(nt), st)
+                }
+                while col < target do {
+                    out[0] := 32
+                    out +:= 1
+                    col +:= 1
+                }
+            }
+            col := target
+        } else if isprint(c) ~= 0 then col +:= 1
+    }
+    mkstr(res, buf, out - buf)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Variables by name.
+#---------------------------------------------------------------------------
+
+procedure .eqname(a:*Desc, b:*byte, n:word) : int32
+    if a.dw = n & memcmp(a.v, b, n) = 0 then return 1
+    return 0
+end
+
+procedure .lookup_var(f:*Frame, s:*Desc, res:*Desc) : int32
+    local p:*byte, n:word, i:word, p0:*Proc, sv:*StaticVar
+    p := s.v
+    n := s.dw
+    if n > 0 & p[0] = 38 then {                      # &
+        if eqname(s, "&subject", 8) ~= 0 then res[0] := rt_kv_subject
+        else if eqname(s, "&pos", 4) ~= 0 then res[0] := rt_kv_pos
+        else if eqname(s, "&random", 7) ~= 0 then res[0] := rt_kv_random
+        else if eqname(s, "&trace", 6) ~= 0 then res[0] := rt_kv_trace
+        else if eqname(s, "&error", 6) ~= 0 then res[0] := rt_kv_error
+        else if eqname(s, "&dump", 5) ~= 0 then res[0] := rt_kv_dump
+        else if eqname(s, "&progname", 9) ~= 0 then res[0] := rt_kv_progname
+        else return 0
+        return 1
+    }
+    if \f & \f.proc then {
+        p0 := f.proc
+        if \p0.lnames then
+            every i := 0 to p0.nlocals - 1 do
+                if eqname(p0.lnames[i], p, n) ~= 0 then {
+                    mkptr(res, D_Var, f.slots[i])
+                    return 1
+                }
+        if \p0.statics then {
+            sv := p0.statics
+            every i := 0 to p0.nstatics - 1 do
+                if eqname(sv[i].name, p, n) ~= 0 then {
+                    mkptr(res, D_Var, sv[i].var)
+                    return 1
+                }
+        }
+    }
+    every i := 0 to icn_nglobals - 1 do
+        if strlen(icn_globals[i].name) = n & memcmp(icn_globals[i].name, p, n) = 0 then {
+            mkptr(res, D_Var, icn_globals[i].var)
+            return 1
+        }
+    return 0
+end
+
+function .variable
+    local s:Desc, c:*CoExpr, old:*Prog, r:int32
+    s := get_str(arg(nargs, argv, 0))
+    if nargs > 1 & isqual(argv[1]) = 0 & dtype(argv[1]) = T_Coexpr &
+            (c := argv[1].v).prog ~= rt_curprog then {
+        # variable(s, C): in the program C belongs to (load())
+        old := rt_curprog
+        rt_setprog(c.prog)
+        r := lookup_var(c.cur, s, res)
+        rt_setprog(old)
+        if r ~= 0 then return S_Ret
+        return S_Fail
+    }
+    if lookup_var(rt_curframe, s, res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+# a || b, for a C string b
+procedure .catstr(res:*Desc, a:*Desc, b:*byte)
+    local lb:word, n:word, p:*byte, a2:Desc
+    a2 := a
+    lb := strlen(b)
+    n := a2.dw + lb
+    p := rt_strbuf(n)
+    if a2.dw > 0 then memcpy(p, a2.v, a2.dw)
+    if lb > 0 then memcpy(p + a2.dw, b, lb)
+    mkstr(res, p, n)
+end
+
+procedure .catdesc(res:*Desc, a:*Desc, b:*Desc)
+    local n:word, p:*byte, a2:Desc, b2:Desc
+    a2 := a
+    b2 := b
+    n := a2.dw + b2.dw
+    p := rt_strbuf(n)
+    if a2.dw > 0 then memcpy(p, a2.v, a2.dw)
+    if b2.dw > 0 then memcpy(p + a2.dw, b2.v, b2.dw)
+    mkstr(res, p, n)
+end
+
+function .name raw
+    local v:*Desc, k:*Tvkywd, tv:*Tvsubs, inner:Desc, buf:[64]byte, tt:*Tvtbl, kimg:Desc
+    local pre:Desc, t:Desc, im:Desc, kk:word, q:*byte, target:*Desc, f:*Frame, p0:*Proc
+    local i:word, sv:*StaticVar, blk:*word, r:*Record, b:*Lelem, l:*List, x:Desc
+    v := arg(nargs, argv, 0)
+    if isvar(v) = 0 then rt_error(111, v)
+    if iand(v.dw, F_Typecode) ~= 0 then {
+        if dtype(v) = T_Tvkywd then {
+            k := v.v
+            if k.kind = 0 then cstr2(res, "&subject")
+            else if k.kind = 1 then cstr2(res, "&pos")
+            else if k.kind = 2 then cstr2(res, "&random")
+            else if k.kind = 3 then cstr2(res, "&trace")
+            else if k.kind = 4 then cstr2(res, "&error")
+            else if k.kind = 5 then cstr2(res, "&dump")
+            else cstr2(res, "&progname")
+            return S_Ret
+        }
+        if dtype(v) = T_Tvsubs then {
+            tv := v.v
+            if f_name(inner, 1, tv.var, site) ~= S_Ret then return S_Fail
+            snprintf(buf, 64, "[%lld:%lld]", tv.pos, tv.pos + tv.len)
+            catstr(res, inner, buf)
+            return S_Ret
+        }
+        if dtype(v) = T_Tvtbl then {
+            tt := v.v
+            kimg := rt_image(tt.key)
+            cstr2(pre, "T")                          # Icon 9.5: T[key]
+            # [dialect] name() of a table element
+            if icn_compat ~= 0 then {                 # Unicon: table_n[key]
+                mkptr(t, D_Table, tt.t)
+                im := rt_image(t)
+                q := im.v
+                kk := 0
+                while kk < im.dw & q[kk] ~= 40 do kk +:= 1
+                mkstr(pre, q, kk)
+            }
+            catstr(x, pre, "[")
+            catdesc(x, x, kimg)
+            catstr(res, x, "]")
+            return S_Ret
+        }
+        return S_Fail
+    }
+    target := v.v
+    f := rt_curframe
+    if \f & \f.proc then {
+        p0 := f.proc
+        if \p0.lnames then
+            every i := 0 to p0.nlocals - 1 do
+                if f.slots[i] = target then {
+                    res[0] := p0.lnames[i]
+                    return S_Ret
+                }
+        if \p0.statics then {
+            sv := p0.statics
+            every i := 0 to p0.nstatics - 1 do
+                if sv[i].var = target then {
+                    res[0] := sv[i].name
+                    return S_Ret
+                }
+        }
+    }
+    every i := 0 to icn_nglobals - 1 do
+        if icn_globals[i].var = target then {
+            cstr2(res, icn_globals[i].name)
+            return S_Ret
+        }
+    # an element of a structure (Icon's get_name)
+    blk := rt_gc_base(target)
+    if \blk & iand(blk[0], 16rff) = T_Record then {
+        r := blk
+        i := (target - r.fields[0]) / sizeof(Desc)
+        if i >= 0 & i < r.rt.nfields then {
+            # [dialect] name() of a record field
+            if icn_compat ~= 0 then {                 # Unicon: record R_n.f
+                cstr2(x, "record ")
+                catdesc(x, x, r.rt.name)
+                snprintf(buf, 40, "_%lld.", r.id)
+                catstr(x, x, buf)
+                catdesc(res, x, r.rt.fnames[i])
+            } else {
+                catstr(x, r.rt.name, ".")
+                catdesc(res, x, r.rt.fnames[i])
+            }
+            return S_Ret
+        }
+    } else if \blk & iand(blk[0], 16rff) = T_Lelem then {
+        b := blk
+        i := (target - b.slots[b.first]) / sizeof(Desc) + 1
+        if i < 1 then i +:= b.nslots
+        while \b.prev do {
+            b := b.prev
+            i +:= b.nused
+        }
+        l := &null
+        # [dialect] name() of a list element
+        if icn_compat ~= 0 then l := rt_gc_find_list(b)
+        if \l then snprintf(buf, 48, "list_%lld[%lld]", l.id, i)     # Unicon: list_n[i]
+        else snprintf(buf, 48, "L[%lld]", i)                           # Icon 9.5: L[i]
+        cstr2(res, buf)
+        return S_Ret
+    }
+    cstr2(res, "?")
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# function(): the names of the built-in functions
+#---------------------------------------------------------------------------
+
+procedure .function_resume(res:*Desc, g:*Gen) : int32
+    local p:*Proc
+    p := rt_builtin_table(g.w[0])
+    g.w[0] +:= 1
+    if /p then return S_Fail
+    res[0] := p.name
+    return S_Susp
+end
+
+function .function
+    local g:*Gen
+    g := gen_new(function_resume)
+    g.w[0] := 0
+    if function_resume(res, g) = S_Susp then return gen_suspend(site, g)
+    return S_Fail
+end
+
+#---------------------------------------------------------------------------
+# display(i, f): local and global variables
+#---------------------------------------------------------------------------
+
+function .display
+    local levels:word, fp:*byte, df:*File, cur:Desc, im:Desc, f:*Frame, p:*Proc, i:word
+    local sv:*StaticVar, ix:*int32, n:word, k:word, t:word
+    if nullarg(nargs, argv, 0) ~= 0 then levels := 1000000 else levels := get_int(argv[0])
+    fp := stderr
+    if nullarg(nargs, argv, 1) = 0 then {
+        if isqual(argv[1]) ~= 0 | dtype(argv[1]) ~= T_File then rt_error(105, argv[1])
+        df := argv[1].v
+        if iand(df.status, Fs_Write) = 0 then rt_error(213, argv[1])
+        fp := df.fp
+    }
+    fflush(stdout)
+    mkptr(cur, D_Coexpr, k_current)
+    im := rt_image(cur)
+    rt_outstr(fp, im)
+    fprintf(fp, "\n\n")
+    f := rt_curframe
+    while \f & \f.proc & levels > 0 do {
+        levels -:= 1
+        p := f.proc
+        rt_outstr(fp, p.name)
+        fprintf(fp, " local identifiers:\n")
+        every i := 0 to p.nlocals - 1 do {
+            fprintf(fp, "   ")
+            rt_outstr(fp, p.lnames[i])
+            fprintf(fp, " = ")
+            rt_outimage(fp, f.slots[i], 0)
+            fprintf(fp, "\n")
+        }
+        if \p.statics then {
+            sv := p.statics
+            every i := 0 to p.nstatics - 1 do {
+                fprintf(fp, "   ")
+                rt_outstr(fp, sv[i].name)
+                fprintf(fp, " = ")
+                rt_outimage(fp, sv[i].var, 0)
+                fprintf(fp, "\n")
+            }
+        }
+        f := f.caller
+    }
+    # globals in lexical order, as Icon's xdisp (an insertion sort)
+    ix := malloc(4 * (icn_nglobals + 1))
+    every i := 0 to icn_nglobals - 1 do ix[i] := i
+    every i := 1 to icn_nglobals - 1 do {
+        k := i
+        while k > 0 & strcmp(icn_globals[ix[k - 1]].name, icn_globals[ix[k]].name) > 0 do {
+            t := ix[k]
+            ix[k] := ix[k - 1]
+            ix[k - 1] := t
+            k -:= 1
+        }
+    }
+    fprintf(fp, "\nglobal identifiers:\n")
+    every n := 0 to icn_nglobals - 1 do {
+        fprintf(fp, "   %s = ", icn_globals[ix[n]].name)
+        rt_outimage(fp, icn_globals[ix[n]].var, 0)
+        fprintf(fp, "\n")
+    }
+    free(ix)
+    fflush(fp)
+    res[0] := nulldesc
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Errors and files.
+#---------------------------------------------------------------------------
+
+function .runerr
+    local n:word
+    n := get_int(arg(nargs, argv, 0))
+    if nargs > 1 then rt_error(n, argv[1])
+    rt_error(n, &null)
+end
+
+function .errorclear
+    rt_errnum := 0
+    rt_haserrval := 0
+    res[0] := nulldesc
+    return S_Ret
+end
+
+function .rename
+    if rename(rt_cname(arg(nargs, argv, 0)), rt_cname(arg(nargs, argv, 1))) ~= 0 then return S_Fail
+    res[0] := nulldesc
+    return S_Ret
+end
+
+procedure .getfile(d:*Desc) : *File
+    if isqual(d) ~= 0 | dtype(d) ~= T_File then rt_error(105, d)
+    return d.v
+end
+
+function .seek
+    local f:*File, pos:word, r:word
+    f := getfile(arg(nargs, argv, 0))
+    pos := get_int(arg(nargs, argv, 1))
+    if /f.fp | iand(f.status, Fs_Dir) ~= 0 then return S_Fail
+    if pos > 0 then r := fseek(f.fp, pos - 1, SEEK_SET)
+    else r := fseek(f.fp, pos, SEEK_END)
+    if r ~= 0 then return S_Fail
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .where
+    local f:*File, p:word
+    f := getfile(arg(nargs, argv, 0))
+    if /f.fp | iand(f.status, Fs_Dir) ~= 0 then return S_Fail
+    p := ftell(f.fp)
+    if p < 0 then return S_Fail
+    mkint(res, p + 1)
+    return S_Ret
+end

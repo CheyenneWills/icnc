@@ -1,0 +1,416 @@
+#
+# rt_io.ticn -- input and output and other system functions, in typed
+# Icon (see compiler/sysgen.icn): write, writes, read, reads, open, close,
+# flush, stop, exit, getenv, setenv, system, remove, delay, collect, the
+# mutex functions.  Reading a line from a C stream, directory entries,
+# the directory test and wait-status decoding are C helpers (rt_func.c).
+#
+
+$include "rt_types.ticn"
+
+$define Fs_Read      8r1
+$define Fs_Write     8r2
+$define Fs_Pipe      8r20
+$define Fs_Window    8r400
+$define Fs_Untrans   8r1000
+$define Fs_Dir       8r2000
+$define Fs_Socket    8r10000
+$define Fs_Messaging 8r200000
+$define Fs_ODBC      8r400000
+$define SPECIAL_OUT  8r210400            # socket, window, messaging
+$define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
+$define D_File       16rB000000000000005
+$define EINTR        4
+
+external stdin : *byte
+external stdout : *byte
+external stderr : *byte
+external k_input : Desc
+external k_output : Desc
+external k_errout : Desc
+external rt_curframe : *Frame
+external fflush(*byte) : int32
+external fputc(int32, *byte) : int32
+external fread(*byte, uword, uword, *byte) : uword
+external fopen(*byte, *byte) : *byte
+external fclose(*byte) : int32
+external popen(*byte, *byte) : *byte
+external pclose(*byte) : int32
+external opendir(*byte) : *byte
+external closedir(*byte) : int32
+external fileno(*byte) : int32
+external read(int32, *byte, uword) : word
+external getenv(*byte) : *byte
+external setenv(*byte, *byte, int32) : int32
+external system(*byte) : int32
+external remove(*byte) : int32
+external usleep(uword) : int32
+external exit(int32) : noreturn
+external __errno_location() : *int32
+external rt_outstr(*byte, *Desc)
+external rt_cname(*Desc) : *byte
+external rt_strdup(*byte, word) : Desc
+external rt_gc_collect(*Frame)
+external rt_special_write(*File, *byte, word)
+external rt_special_reads(*File, word, *Desc) : int32
+external rt_special_open_p(*Desc, *byte, int32, *Desc, *Desc) : int32
+external rt_special_close(*File, *Desc) : int32
+external rt_sock_open_p(*Desc, *byte, word, *Desc) : int32
+external rt_window_flush(*File)
+external rt_dbm_list(*File, int32) : *List
+external rt_thread_delay(word, *Desc) : int32
+external file_readline(*File, *Desc) : int32
+external rt_dir_next(*File, *Desc, word) : int32
+external rt_isdir(*byte) : int32
+external rt_exitstatus(int32, word) : word
+external get_int(*Desc) : word
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external gen_suspend(*Desc, *Gen) : int32
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+private getfile, newfile, do_write, outs, outnl, optint2
+
+procedure .getfile(d:*Desc) : *File
+    if isqual(d) ~= 0 | dtype(d) ~= T_File then rt_error(105, d)
+    return d.v
+end
+
+procedure .optint2(nargs:int32, argv:*Desc, i:word, def:word) : word
+    if nullarg(nargs, argv, i) ~= 0 then return def
+    return get_int(argv[i])
+end
+
+# a file block (rt_file_new)
+procedure .newfile(fp:*byte, name:*Desc, status:word, fd:word) : *File
+    local f:*File
+    f := rt_alloc_block(sizeof(File))
+    f.title := T_File
+    f.fp := fp
+    f.status := status
+    f.name := name
+    f.fd := fd
+    f.aux := &null
+    f.extra := nulldesc
+    return f
+end
+
+#---------------------------------------------------------------------------
+# Output.  A socket, window or messaging file goes through
+# rt_special_write.
+#---------------------------------------------------------------------------
+
+procedure .outs(fp:*byte, sp:*File, s:*Desc)
+    if \sp then rt_special_write(sp, s.v, s.dw)
+    else rt_outstr(fp, s)
+end
+
+procedure .outnl(fp:*byte, sp:*File)
+    if \sp then rt_special_write(sp, "\n", 1)
+    else fputc(10, fp)
+end
+
+procedure .do_write(res:*Desc, nargs:int32, argv:*Desc, f0:*File, nl:word) : int32
+    local sp:*File, i:word, a:*Desc, f:*File, s:Desc, fp:*byte
+    # to &output or &errout (a loaded program may have its own)
+    fp := f0.fp
+    if iand(f0.status, SPECIAL_OUT) ~= 0 then sp := f0 else sp := &null
+    res[0] := nulldesc
+    every i := 0 to nargs - 1 do {
+        a := argv[i]
+        if isqual(a) = 0 & dtype(a) = T_File then {
+            f := a.v
+            if iand(f.status, Fs_Write) = 0 then rt_error(213, a)
+            if nl ~= 0 & i > 0 then outnl(fp, sp)      # write() ends the line on the old file
+            fp := f.fp
+            if iand(f.status, SPECIAL_OUT) ~= 0 then sp := f else sp := &null
+            res[0] := a
+            next
+        }
+        if a.dw = D_Null then {
+            mkstr(res, &null, 0)
+            next
+        }
+        if rt_cnv_str(a, s) = 0 then rt_error(109, a)
+        outs(fp, sp, s)
+        res[0] := s
+    }
+    if nl ~= 0 then outnl(fp, sp)
+    return S_Ret
+end
+
+function .write
+    return do_write(res, nargs, argv, k_output.v, 1)
+end
+
+function .writes
+    return do_write(res, nargs, argv, k_output.v, 0)
+end
+
+function .stop
+    local r:Desc, ef:*File
+    fflush(stdout)
+    do_write(r, nargs, argv, k_errout.v, 1)
+    fflush(stderr)
+    ef := k_errout.v
+    if \ef.fp then fflush(ef.fp)
+    exit(1)
+end
+
+function .exit
+    local st:word
+    st := optint2(nargs, argv, 0, 0)
+    fflush(stdout)
+    exit(st)
+end
+
+#---------------------------------------------------------------------------
+# Input.
+#---------------------------------------------------------------------------
+
+function .read
+    local f:*File
+    if nullarg(nargs, argv, 0) ~= 0 then f := k_input.v else f := getfile(argv[0])
+    if file_readline(f, res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .reads
+    local f:*File, n:word, d:Desc, buf:*byte, r:word, got:uword
+    if nullarg(nargs, argv, 0) ~= 0 then f := k_input.v else f := getfile(argv[0])
+    if iand(f.status, Fs_Read) = 0 | (/f.fp & iand(f.status, SPECIAL_IN) = 0) then {
+        mkptr(d, D_File, f)
+        rt_error(212, d)
+    }
+    n := optint2(nargs, argv, 1, 1)
+    if n <= 0 then rt_error(205, arg(nargs, argv, 1))
+    if iand(f.status, Fs_Dir) ~= 0 then {
+        if rt_dir_next(f, res, n) ~= 0 then return S_Ret
+        return S_Fail
+    }
+    if iand(f.status, SPECIAL_IN) ~= 0 then {
+        if rt_special_reads(f, n, res) ~= 0 then return S_Ret
+        return S_Fail
+    }
+    buf := rt_alloc_atomic(n)
+    if iand(f.status, Fs_Socket) ~= 0 then {
+        # a socket returns what has arrived, up to n bytes
+        repeat {
+            r := read(f.fd, buf, n)
+            if r >= 0 | __errno_location()[0] ~= EINTR then break
+        }
+        if r <= 0 then return S_Fail
+        mkstr(res, buf, r)
+        return S_Ret
+    }
+    got := fread(buf, 1, n, f.fp)
+    if got = 0 then return S_Fail
+    mkstr(res, buf, got)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# open, close, flush.
+#---------------------------------------------------------------------------
+
+# s contains one of the characters in cs (a C string)
+procedure .hasany(s:*Desc, cs:*byte) : int32
+    local i:word, j:word, p:*byte
+    p := s.v
+    every i := 0 to s.dw - 1 do {
+        j := 0
+        while cs[j] ~= 0 do {
+            if p[i] = cs[j] then return 1
+            j +:= 1
+        }
+    }
+    return 0
+end
+
+function .open
+    local name:Desc, mode:Desc, st:word, app:word, creat:word, pipe:word, untrans:word
+    local i:word, c:word, m:*byte, cname:*byte, fp:*byte, d:*byte, f:*File, mp:*byte, t:word
+    name := get_str(arg(nargs, argv, 0))
+    if nullarg(nargs, argv, 1) ~= 0 then mkstr(mode, "r", 1) else mode := get_str(argv[1])
+    # Unicon's special files: sockets, windows, DBM, messaging, ODBC
+    if hasany(mode, "gGxXdDmMoO") ~= 0 then
+        return rt_special_open_p(name, rt_cname(mode), nargs, argv, res)
+    if hasany(mode, "nN") ~= 0 then
+        return rt_sock_open_p(name, rt_cname(mode), optint2(nargs, argv, 2, 0), res)
+    st := 0
+    app := 0
+    creat := 0
+    pipe := 0
+    untrans := 0
+    mp := mode.v
+    every i := 0 to mode.dw - 1 do {
+        c := ior(mp[i], 32)                       # lower case
+        if c = 114 then st := ior(st, Fs_Read)                      # r
+        else if c = 119 then st := ior(st, Fs_Write)                # w
+        else if c = 99 then {                                       # c
+            st := ior(st, Fs_Write)
+            creat := 1
+        } else if c = 97 then {                                       # a
+            st := ior(st, Fs_Write)
+            app := 1
+        } else if c = 98 then st := ior(st, Fs_Read + Fs_Write)       # b
+        else if c = 116 then &null                                  # t
+        else if c = 117 then untrans := 1                           # u
+        else if c = 112 then pipe := 1                              # p
+        else rt_error(209, mode)
+    }
+    if st = 0 then st := Fs_Read
+    if app ~= 0 then {
+        if iand(st, Fs_Read) ~= 0 then m := "a+" else m := "a"
+    } else if st = Fs_Read + Fs_Write then {
+        if creat ~= 0 then m := "w+" else m := "r+"
+    } else if iand(st, Fs_Write) ~= 0 then m := "w"
+    else m := "r"
+    cname := rt_cname(name)
+    if pipe ~= 0 then {
+        if st = Fs_Read + Fs_Write then rt_error(209, mode)
+        fflush(stdout)
+        if iand(st, Fs_Write) ~= 0 then fp := popen(cname, "w") else fp := popen(cname, "r")
+    } else {
+        # a directory opened for reading yields its entries (Icon's fsys.r)
+        if st = Fs_Read & rt_isdir(cname) ~= 0 then {
+            d := opendir(cname)
+            if /d then return S_Fail
+            f := newfile(d, name, Fs_Read + Fs_Dir, -1)
+            mkptr(res, D_File, f)
+            return S_Ret
+        }
+        fp := fopen(cname, m)
+    }
+    if /fp then return S_Fail
+    if pipe ~= 0 then st := ior(st, Fs_Pipe)
+    if untrans ~= 0 then st := ior(st, Fs_Untrans)
+    f := newfile(fp, name, st, fileno(fp))
+    mkptr(res, D_File, f)
+    return S_Ret
+end
+
+function .close
+    local f:*File, r:word, st:word
+    f := getfile(arg(nargs, argv, 0))
+    if iand(f.status, Fs_Window + 8r100000 + Fs_Messaging + Fs_ODBC) ~= 0 then {
+        r := rt_special_close(f, res)
+        if r = S_Ret & res.dw = D_Null then res[0] := argv[0]
+        return r
+    }
+    if iand(f.status, Fs_Dir) ~= 0 then {
+        if \f.fp then closedir(f.fp)
+        f.fp := &null
+        f.status := 0
+        res[0] := argv[0]
+        return S_Ret
+    }
+    if \f.fp & f.fp ~= stdin & f.fp ~= stdout & f.fp ~= stderr then {
+        if iand(f.status, Fs_Pipe) ~= 0 then {
+            fflush(stdout)
+            st := pclose(f.fp)
+            f.fp := &null
+            f.status := 0
+            mkint(res, rt_exitstatus(st, st))
+            return S_Ret
+        }
+        fclose(f.fp)
+        f.fp := &null
+    } else if \f.fp then fflush(f.fp)
+    f.status := 0
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .flush
+    local f:*File
+    f := getfile(arg(nargs, argv, 0))
+    if iand(f.status, Fs_Window) ~= 0 then rt_window_flush(f)
+    else if \f.fp & iand(f.status, Fs_Dir + Fs_Socket) = 0 then fflush(f.fp)
+    res[0] := argv[0]
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# The environment and processes.
+#---------------------------------------------------------------------------
+
+function .getenv
+    local v:*byte
+    v := getenv(rt_cname(arg(nargs, argv, 0)))
+    if /v then return S_Fail
+    res[0] := rt_strdup(v, strlen(v))
+    return S_Ret
+end
+
+# Unicon: setenv(name, value)
+function .setenv
+    if setenv(rt_cname(arg(nargs, argv, 0)), rt_cname(arg(nargs, argv, 1)), 1) < 0 then
+        return S_Fail
+    res[0] := nulldesc
+    return S_Ret
+end
+
+function .system
+    local c:*byte, st:word
+    c := rt_cname(arg(nargs, argv, 0))
+    fflush(stdout)
+    st := system(c)
+    mkint(res, rt_exitstatus(st, -1))
+    return S_Ret
+end
+
+function .remove
+    if remove(rt_cname(arg(nargs, argv, 0))) ~= 0 then return S_Fail
+    res[0] := nulldesc
+    return S_Ret
+end
+
+function .delay
+    local ms:word
+    ms := optint2(nargs, argv, 0, 0)
+    if rt_thread_delay(ms, res) = S_Block then return S_Block     # other threads run
+    usleep(ms * 1000)
+    res[0] := nulldesc
+    return S_Ret
+end
+
+# collect(): safe right here -- a built-in's arguments are copies of
+# values that also live in frame slots or globals, so the roots
+# reachable from the current frame are still exact
+function .collect
+    rt_gc_collect(rt_curframe)
+    res[0] := nulldesc
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# key(d) and !d on a DBM file: its keys or values
+#---------------------------------------------------------------------------
+
+procedure .dbmlist_resume(res:*Desc, g:*Gen) : int32
+    local l:*List
+    l := g.d[0].v
+    if g.w[0] > l.size then return S_Fail
+    res[0] := list_elem(l, g.w[0])
+    g.w[0] +:= 1
+    return S_Susp
+end
+
+procedure .rt_dbm_gen(res:*Desc, site:*Desc, f:*File, values:int32) : int32
+    return rt_list_gen(res, site, rt_dbm_list(f, values))
+end
+
+# generate the elements of l
+procedure .rt_list_gen(res:*Desc, site:*Desc, l:*List) : int32
+    local g:*Gen
+    g := gen_new(dbmlist_resume)
+    mkptr(g.d[0], D_List, l)
+    g.w[0] := 1
+    if dbmlist_resume(res, g) = S_Susp then return gen_suspend(site, g)
+    return S_Fail
+end

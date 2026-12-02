@@ -1,0 +1,11 @@
+# the -unicon settings when no Unicon is configured (UNICON_HOME): those of
+# Unicon 13.3; runtime/Makefile copies this to dialect.inc
+data dl_sort_numeric:word
+   1
+end
+data dl_real_digits:word
+   16
+end
+const unicon_arities:[]Arity
+   &null, 0, 0
+end

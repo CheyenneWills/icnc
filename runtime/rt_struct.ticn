@@ -1,0 +1,826 @@
+#
+# rt_struct.ticn -- more Icon operators, in typed Icon (see
+# compiler/sysgen.icn): exponentiation, exchange and reversible
+# assignment, to-by, subscripts and sections, fields and methods, list
+# literals, !x, ?x, =s, ^c, and helpers for compiled fast paths.
+#
+# A generator operator takes a site slot as well: it returns S_Susp after
+# storing its state (a Gen, whose resume procedure produces the next
+# result) in the site.
+#
+
+$include "rt_types.ticn"
+
+$define INT_MIN -9223372036854775808
+$define BIG_POWER 5
+$define KW_Subject 0
+$define KW_Random 2
+
+external pow(double, double) : double
+external big_powri(double, *Desc) : double
+external rt_refresh(*CoExpr) : *CoExpr
+external rt_dbm_gen(*Desc, *Desc, *File, int32) : int32
+external k_subject : Desc
+external realres(*Desc, double)
+external dval(*Desc) : double
+external arith_args(*Desc, *Desc, *Desc, *Desc) : int32
+external mkint(*Desc, word)
+external mkreal(*Desc, double)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+
+global stub:RecType, stub_names:[2]Desc     # the stub object (self$Super)
+
+#---------------------------------------------------------------------------
+# Helpers.
+#---------------------------------------------------------------------------
+
+inline isvar, gen_suspend, mkstr, substr_result
+
+procedure .isvar(d:*Desc) : int32
+    if iand(d.dw, F_Nqual + F_Var) = F_Nqual + F_Var then return 1
+    return 0
+end
+
+procedure .mkstr(d:*Desc, s:*byte, n:word)
+    d.dw := n
+    d.v := s
+end
+
+procedure .gen_suspend(site:*Desc, g:*Gen) : int32
+    site.dw := D_Gen
+    site.v := g
+    return S_Susp
+end
+
+# start a generator: its first result, and the site when it can resume
+procedure .gen_start(res:*Desc, site:*Desc, g:*Gen) : int32
+    if g.resume(res, g) = S_Susp then return gen_suspend(site, g)
+    return S_Fail
+end
+
+#---------------------------------------------------------------------------
+# x ^ y
+#---------------------------------------------------------------------------
+
+procedure .op_power(res:*Desc, a:*Desc, b:*Desc) : int32
+    local x:Desc, y:Desc, k:int32, base:word, e:word, r:word, bb:word, ee:word, ovf:word
+    local rr:double, v:double, n:word, bx:double, ey:double
+    k := arith_args(a, b, x, y)
+    if k = 1 then {
+        base := x.v
+        e := y.v
+        r := 1
+        ovf := 0
+        if e < 0 then {
+            if base = 0 then rt_error(204, &null)
+            if base = 1 then r := 1
+            else if base = -1 then {
+                if iand(e, 1) ~= 0 then r := -1 else r := 1
+            } else r := 0
+        } else {
+            bb := base
+            ee := e
+            while ee > 0 & ovf = 0 do {
+                if iand(ee, 1) ~= 0 then (r := checked_mul(r, bb)) | (ovf := 1)
+                ee := shift_right_arith(ee, 1)
+                if ee ~= 0 then (bb := checked_mul(bb, bb)) | (ovf := 1)
+            }
+        }
+        if ovf ~= 0 then res[0] := big_arith(BIG_POWER, x, y)
+        else mkint(res, r)
+    } else if k = 2 then res[0] := big_arith(BIG_POWER, x, y)
+    else if y.dw = D_Integer then {
+        # real ^ integer: repeated squaring, as Icon's ripow (pow() can
+        # round differently, e.g. 10.0 ^ 23)
+        rr := dval(x)
+        n := y.v
+        if rr = 0.0 & n <= 0 then rt_error(204, &null)
+        if n < 0 then {
+            n := -1 - n
+            rr := 1.0 / rr
+            v := rr
+        } else v := 1.0
+        while n > 0 do {
+            if iand(n, 1) ~= 0 then v *:= rr
+            rr *:= rr
+            n := shift_right_arith(n, 1)
+        }
+        realres(res, v)
+    } else if y.dw = D_Lrgint then realres(res, big_powri(dval(x), y))
+    else {
+        bx := dval(x)
+        ey := dval(y)
+        if bx = 0.0 & ey < 0.0 then rt_error(204, &null)
+        if bx < 0.0 then rt_error(206, &null)
+        realres(res, pow(bx, ey))
+    }
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# x :=: y, x <- y, x <-> y
+#---------------------------------------------------------------------------
+
+procedure .same_var(u:*Desc, v:*Desc) : int32
+    local ku:*Tvkywd, kv:*Tvkywd, tu:*Tvtbl, tv:*Tvtbl
+    if u.dw ~= v.dw then return 0
+    if iand(u.dw, F_Typecode) = 0 then {
+        if u.v = v.v then return 1
+        return 0
+    }
+    if dtype(u) = T_Tvkywd then {
+        ku := u.v
+        kv := v.v
+        if ku.kind = kv.kind then return 1
+        return 0
+    }
+    if dtype(u) = T_Tvtbl then {
+        tu := u.v
+        tv := v.v
+        if tu.t = tv.t & equiv(tu.key, tv.key) ~= 0 then return 1
+    }
+    return 0
+end
+
+# when swapping two substrings of the same string, the rightmost one's
+# position moves after the earlier one is assigned
+procedure .substr_swap_adj(a:*Desc, b:*Desc, adj:*word)
+    local ta:*Tvsubs, tb:*Tvsubs
+    adj[0] := 0
+    adj[1] := 0
+    if iand(a.dw, F_Typecode) ~= 0 & dtype(a) = T_Tvsubs &
+        iand(b.dw, F_Typecode) ~= 0 & dtype(b) = T_Tvsubs then {
+        ta := a.v
+        tb := b.v
+        if same_var(ta.var, tb.var) ~= 0 then {
+            if ta.pos > tb.pos then adj[0] := ta.len - tb.len
+            else if tb.pos > ta.pos then adj[1] := tb.len - ta.len
+        }
+    }
+end
+
+procedure .swap2(a:*Desc, b:*Desc, av:*Desc, bv:*Desc, adj:*word) : int32
+    local t:*Tvsubs
+    if isvar(a) = 0 then rt_error(111, a)
+    if isvar(b) = 0 then rt_error(111, b)
+    deref(a, av)
+    deref(b, bv)
+    substr_swap_adj(a, b, adj)
+    if assign(a, bv) ~= S_Ret then return S_Fail
+    if adj[1] ~= 0 then {
+        t := b.v
+        t.pos +:= adj[1]
+    }
+    if assign(b, av) ~= S_Ret then return S_Fail
+    if adj[0] ~= 0 then {
+        t := a.v
+        t.pos +:= adj[0]
+    }
+    return S_Ret
+end
+
+procedure .op_swap(res:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc, adj:[2]word
+    if swap2(a, b, av, bv, adj) ~= S_Ret then return S_Fail
+    res[0] := a
+    return S_Ret
+end
+
+procedure .rasgn_resume(res:*Desc, g:*Gen) : int32
+    assign(g.d[0], g.d[1])
+    return S_Fail
+end
+
+procedure .op_rasgn(res:*Desc, site:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc, g:*Gen
+    deref(a, av)
+    deref(b, bv)
+    if isvar(a) = 0 then rt_error(111, a)
+    if assign(a, bv) ~= S_Ret then return S_Fail
+    res[0] := a
+    g := gen_new(rasgn_resume)
+    g.d[0] := a
+    g.d[1] := av
+    return gen_suspend(site, g)
+end
+
+procedure .rswap_resume(res:*Desc, g:*Gen) : int32
+    local t:*Tvsubs
+    if assign(g.d[0], g.d[2]) = S_Ret then {
+        if g.w[1] ~= 0 then {
+            t := g.d[1].v
+            t.pos -:= g.w[1]
+        }
+        if assign(g.d[1], g.d[3]) = S_Ret & g.w[0] ~= 0 then {
+            t := g.d[0].v
+            t.pos -:= g.w[0]
+        }
+    }
+    return S_Fail
+end
+
+procedure .op_rswap(res:*Desc, site:*Desc, a:*Desc, b:*Desc) : int32
+    local av:Desc, bv:Desc, adj:[2]word, g:*Gen
+    if swap2(a, b, av, bv, adj) ~= S_Ret then return S_Fail
+    res[0] := a
+    g := gen_new(rswap_resume)
+    g.d[0] := a
+    g.d[1] := b
+    g.d[2] := av
+    g.d[3] := bv
+    g.w[0] := adj[0]
+    g.w[1] := adj[1]
+    return gen_suspend(site, g)
+end
+
+#---------------------------------------------------------------------------
+# i to j by k
+#---------------------------------------------------------------------------
+
+# w[0] the next value, w[1] the limit, w[2] the step, w[3] set on overflow
+procedure .toby_resume(res:*Desc, g:*Gen) : int32
+    local i:word, j:word, k:word
+    i := g.w[0]
+    j := g.w[1]
+    k := g.w[2]
+    if g.w[3] ~= 0 then return S_Fail
+    if k > 0 then { if i > j then return S_Fail }
+    else if i < j then return S_Fail
+    mkint(res, i)
+    (g.w[0] := checked_add(i, k)) | (g.w[3] := 1)
+    return S_Susp
+end
+
+procedure .toby_real_resume(res:*Desc, g:*Gen) : int32
+    local i:double, j:double, k:double, d0:*DescR
+    i := dval(g.d[0])
+    j := dval(g.d[1])
+    k := dval(g.d[2])
+    if k > 0.0 then { if i > j then return S_Fail }
+    else if i < j then return S_Fail
+    mkreal(res, i)
+    mkreal(g.d[0], i + k)
+    return S_Susp
+end
+
+procedure .int_toby(res:*Desc, site:*Desc, i:word, j:word, k:word) : int32
+    local g:*Gen
+    g := gen_new(toby_resume)
+    g.w[0] := i
+    g.w[1] := j
+    g.w[2] := k
+    g.w[3] := 0
+    return gen_start(res, site, g)
+end
+
+procedure .op_toby(res:*Desc, site:*Desc, a:*Desc, b:*Desc, c:*Desc) : int32
+    local av:Desc, bv:Desc, cv:Desc, x:Desc, y:Desc, z:Desc, i:word, j:word, k:word, g:*Gen
+    deref(a, av)
+    deref(b, bv)
+    deref(c, cv)
+    # [dialect] to-by: Icon 9.5 integers only, Unicon reals too
+    if icn_compat = 0 then {                     # Icon 9.5: integers only
+        if rt_cnv_int(av, addr(i)) = 0 then rt_error(101, av)
+        if rt_cnv_int(bv, addr(j)) = 0 then rt_error(101, bv)
+        if rt_cnv_int(cv, addr(k)) = 0 then rt_error(101, cv)
+        if k = 0 then rt_error(211, cv)
+        return int_toby(res, site, i, j, k)
+    }
+    # Unicon (omisc.r): with integer from and by, to is converted to an
+    # integer (a real is truncated) and the integers are generated
+    if av.dw = D_Integer & cv.dw = D_Integer then {
+        if rt_cnv_int(bv, addr(j)) = 0 then rt_error(101, bv)
+        if cv.v = 0 then rt_error(211, cv)
+        return int_toby(res, site, av.v, j, cv.v)
+    }
+    if cnv_num(av, x) = 0 then rt_error(102, av)
+    if cnv_num(bv, y) = 0 then rt_error(102, bv)
+    if cnv_num(cv, z) = 0 then rt_error(102, cv)
+    if x.dw = D_Integer & y.dw = D_Integer & z.dw = D_Integer then {
+        if z.v = 0 then rt_error(211, z)
+        return int_toby(res, site, x.v, y.v, z.v)
+    }
+    if dval(z) = 0.0 then rt_error(211, z)
+    g := gen_new(toby_real_resume)
+    mkreal(g.d[0], dval(x))
+    mkreal(g.d[1], dval(y))
+    mkreal(g.d[2], dval(z))
+    return gen_start(res, site, g)
+end
+
+#---------------------------------------------------------------------------
+# Subscripts, sections, fields.
+#---------------------------------------------------------------------------
+
+# s[pos+:len] where var is the variable (if any) holding the string strv
+procedure .substr_result(res:*Desc, var:*Desc, strv:*Desc, pos:word, len:word)
+    local old:*Tvsubs, tv:*Tvsubs, s:Desc, p:*byte
+    if isvar(var) ~= 0 & iand(var.dw, F_Typecode) ~= 0 & dtype(var) = T_Tvsubs then {
+        # a substring of a substring: refer to the underlying variable
+        old := var.v
+        tv := rt_alloc_block(sizeof(Tvsubs))
+        tv.title := T_Tvsubs
+        tv.pos := old.pos + pos - 1
+        tv.len := len
+        tv.var := old.var
+        mkptr(res, D_Tvsubs, tv)
+        return
+    }
+    if isvar(var) ~= 0 & isqual(strv) ~= 0 then {
+        tv := rt_alloc_block(sizeof(Tvsubs))
+        tv.title := T_Tvsubs
+        tv.pos := pos
+        tv.len := len
+        tv.var := var
+        mkptr(res, D_Tvsubs, tv)
+        return
+    }
+    s := get_str(strv)
+    p := s.v
+    mkstr(res, p + pos - 1, len)
+end
+
+procedure .record_field_index(r:*Record, name:*Desc) : word
+    local i:word, f:*Desc
+    every i := 0 to r.rt.nfields - 1 do {
+        f := r.rt.fnames[i]
+        if f.dw = name.dw & memcmp(f.v, name.v, name.dw) = 0 then return i
+    }
+    return -1
+end
+
+# a record type is a Unicon class instance if it has a __m field
+procedure .rt_is_object(rt:*RecType) : int32
+    local i:word, f:*Desc
+    every i := 0 to rt.nfields - 1 do {
+        f := rt.fnames[i]
+        if f.dw = 3 & memcmp(f.v, "__m", 3) = 0 then return 1
+    }
+    return 0
+end
+
+procedure .stub_rt() : *RecType
+    if stub.nfields = 0 then {
+        mkstr(stub_names[0], "__s", 3)
+        mkstr(stub_names[1], "__m", 3)
+        mkstr(stub.name, "stub", 4)
+        stub.fnames := stub_names
+        stub.nfields := 2
+    }
+    return stub
+end
+
+# o.name where o is an object without that member: look name up in the
+# methods vector o.__m.  A method yields a bound method (self is o.__s);
+# a superclass methods vector yields a stub object whose __m is that
+# vector (for self$Super.m(...)), as in Unicon's imisc.r.
+procedure .method_field(res:*Desc, rec:*Record, name:*Desc) : int32
+    local rd:Desc, mname:Desc, mi:word, md:*Desc, mv:*Record, k:word, m:*Desc, self:Desc
+    local f0:*Desc, st:*Record, b:*Method
+    mkptr(rd, D_Record, rec)
+    mkstr(mname, "__m", 3)
+    mi := record_field_index(rec, mname)
+    md := rec.fields[mi]
+    if isqual(md) ~= 0 | dtype(md) ~= T_Record then rt_error(107, rd)
+    mv := md.v
+    k := record_field_index(mv, name)
+    if k < 0 then rt_error(207, rd)
+    m := mv.fields[k]
+    f0 := rec.rt.fnames[0]
+    if f0.dw = 3 & memcmp(f0.v, "__s", 3) = 0 then self := rec.fields[0]
+    else self := rd
+    if isqual(m) = 0 & dtype(m) = T_Record then {
+        st := rt_mkrec(stub_rt())
+        st.fields[0] := self
+        st.fields[1] := m
+        mkptr(res, D_Record, st)
+        return S_Ret
+    }
+    b := rt_alloc_block(sizeof(Method))
+    b.title := T_Method
+    b.proc := m
+    b.self := self
+    mkptr(res, D_Method, b)
+    return S_Ret
+end
+
+# the inline cache's miss path for r.name in compiled code: the field's
+# index, remembered as (record type, index) in cache; -1 (no cache entry)
+# when the field must be found by op_field (an object's method)
+procedure .rt_field_index(r:*Record, name:*Desc, cache:**byte) : word
+    local k:word, rd:Desc
+    k := record_field_index(r, name)
+    if k < 0 then {
+        if rt_is_object(r.rt) ~= 0 then return -1
+        mkptr(rd, D_Record, r)
+        rt_error(207, rd)
+    }
+    cache[0] := r.rt
+    cache[1] := k
+    return k
+end
+
+procedure .new_tvtbl(res:*Desc, t:*Table, key:*Desc)
+    local tv:*Tvtbl
+    tv := rt_alloc_block(sizeof(Tvtbl))
+    tv.title := T_Tvtbl
+    tv.t := t
+    tv.key := key
+    mkptr(res, D_Tvtbl, tv)
+end
+
+procedure .op_subsc(res:*Desc, x:*Desc, i:*Desc) : int32
+    local xv:Desc, iv:Desc, t:word, l:*List, k:word, f:*File, r:*Record, s:Desc, p:word
+    local sp:*byte
+    deref(x, xv)
+    deref(i, iv)
+    if isqual(xv) = 0 then {
+        t := dtype(xv)
+        if t = T_List then {
+            l := xv.v
+            if rt_cnv_int(iv, addr(k)) = 0 then rt_error(101, iv)
+            if k <= 0 then k +:= l.size + 1
+            if k < 1 | k > l.size then return S_Fail
+            mkptr(res, D_Var, list_elem(l, k))
+            return S_Ret
+        }
+        if t = T_File & iand((f := xv.v).status, Fs_Msg) ~= 0 then
+            return rt_msg_subsc(f, iv, res)          # a header, or a POP message
+        if t = T_File & iand((f := xv.v).status, Fs_Dbm) ~= 0 then {
+            new_tvtbl(res, xv.v, iv)          # a DBM key: the "table" is the file
+            return S_Ret
+        }
+        if t = T_Table then {
+            # always a trapped variable, as in Icon: the key is looked up
+            # when it is dereferenced or assigned
+            new_tvtbl(res, xv.v, iv)
+            return S_Ret
+        }
+        if t = T_Record then {
+            r := xv.v
+            if isqual(iv) ~= 0 then {
+                k := record_field_index(r, iv)
+                if k < 0 then return S_Fail
+            } else {
+                if rt_cnv_int(iv, addr(k)) = 0 then rt_error(101, iv)
+                if k <= 0 then k +:= r.rt.nfields + 1
+                if k < 1 | k > r.rt.nfields then return S_Fail
+                k -:= 1
+            }
+            mkptr(res, D_Var, r.fields[k])
+            return S_Ret
+        }
+        if not (t = (T_Integer | T_Lrgint | T_Real | T_Cset)) then rt_error(114, xv)
+    }
+    if rt_cnv_str(xv, s) = 0 then rt_error(114, xv)
+    if rt_cnv_int(iv, addr(k)) = 0 then rt_error(101, iv)
+    p := cvpos(k, s.dw)
+    if p = 0 | p > s.dw then return S_Fail
+    if isqual(xv) ~= 0 then substr_result(res, x, xv, p, 1)
+    else {
+        sp := s.v
+        mkstr(res, sp + p - 1, 1)
+    }
+    return S_Ret
+end
+
+procedure .op_sect(res:*Desc, x:*Desc, i:*Desc, j:*Desc) : int32
+    local xv:Desc, iv:Desc, jv:Desc, a:word, b:word, l:*List, p:word, q:word, t:word, n:*List
+    local k:word, s:Desc, sp:*byte
+    deref(x, xv)
+    deref(i, iv)
+    deref(j, jv)
+    if rt_cnv_int(iv, addr(a)) = 0 then rt_error(101, iv)
+    if rt_cnv_int(jv, addr(b)) = 0 then rt_error(101, jv)
+    if isqual(xv) = 0 & dtype(xv) = T_List then {
+        l := xv.v
+        p := cvpos(a, l.size)
+        q := cvpos(b, l.size)
+        if p = 0 | q = 0 then return S_Fail
+        if p > q then {
+            t := p
+            p := q
+            q := t
+        }
+        n := list_new(0, &null)
+        every k := p to q - 1 do list_put(n, list_elem(l, k))
+        mkptr(res, D_List, n)
+        return S_Ret
+    }
+    if rt_cnv_str(xv, s) = 0 then rt_error(110, xv)
+    p := cvpos(a, s.dw)
+    q := cvpos(b, s.dw)
+    if p = 0 | q = 0 then return S_Fail
+    if p > q then {
+        t := p
+        p := q
+        q := t
+    }
+    if isqual(xv) ~= 0 then substr_result(res, x, xv, p, q - p)
+    else {
+        sp := s.v
+        mkstr(res, sp + p - 1, q - p)
+    }
+    return S_Ret
+end
+
+procedure .op_field(res:*Desc, r:*Desc, name:*Desc) : int32
+    local rv:Desc, rec:*Record, k:word
+    deref(r, rv)
+    if isqual(rv) ~= 0 | dtype(rv) ~= T_Record then rt_error(107, rv)
+    rec := rv.v
+    k := record_field_index(rec, name)
+    if k < 0 then {
+        if rt_is_object(rec.rt) ~= 0 then return method_field(res, rec, name)
+        rt_error(207, rv)
+    }
+    mkptr(res, D_Var, rec.fields[k])
+    return S_Ret
+end
+
+procedure .op_llist(res:*Desc, n:int32, argv:*Desc) : int32
+    local l:*List, i:word, v:Desc
+    l := list_new_sized(n)
+    every i := 0 to n - 1 do {
+        deref(argv[i], v)
+        list_put(l, v)
+    }
+    mkptr(res, D_List, l)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# !x
+#---------------------------------------------------------------------------
+
+# d[0] the variable holding the string (or &null), d[1] the string, w[0]
+# the next position
+procedure .bang_str_resume(res:*Desc, g:*Gen) : int32
+    local i:word, s:Desc, sp:*byte
+    i := g.w[0]
+    if isvar(g.d[0]) ~= 0 then {
+        deref(g.d[0], s)
+        if isqual(s) = 0 then return S_Fail
+    } else s := g.d[1]
+    if i > s.dw then return S_Fail
+    g.w[0] +:= 1
+    if isvar(g.d[0]) ~= 0 then substr_result(res, g.d[0], s, i, 1)
+    else {
+        sp := s.v
+        mkstr(res, sp + i - 1, 1)
+    }
+    return S_Susp
+end
+
+procedure .bang_list_resume(res:*Desc, g:*Gen) : int32
+    local b:*Lelem, j:word
+    b := g.p
+    j := g.w[0]
+    while \b & j >= b.nused do {
+        b := b.nxt
+        j := 0
+    }
+    if /b then return S_Fail
+    mkptr(res, D_Var, b.slots[(b.first + j) % b.nslots])
+    g.p := b
+    g.w[0] := j + 1
+    return S_Susp
+end
+
+# sets and tables are generated from a snapshot of their elements, so
+# insertions or deletions during generation never cause an element to be
+# produced twice; elements deleted before being reached are skipped
+procedure .table_snapshot(t:*Table, n:*word) : **Telem
+    local a:**Telem, k:word, b:word, e:*Telem
+    a := rt_alloc_ptrs((t.size + 1) * WordSize)
+    k := 0
+    every b := 0 to t.nbuckets - 1 do {
+        e := t.buckets[b]
+        while \e do {
+            a[k] := e
+            k +:= 1
+            e := e.chain
+        }
+    }
+    n[0] := k
+    return a
+end
+
+procedure .bang_table_resume(res:*Desc, g:*Gen) : int32
+    local t:*Table, a:**Telem, e:*Telem
+    t := g.d[0].v
+    a := g.p
+    while g.w[0] < g.w[1] do {
+        e := a[g.w[0]]
+        g.w[0] +:= 1
+        if e.title = T_Telem then {               # not deleted
+            if t.title = T_Set then res[0] := e.key
+            else mkptr(res, D_Var, e.val)
+            return S_Susp
+        }
+    }
+    return S_Fail
+end
+
+procedure .bang_rec_resume(res:*Desc, g:*Gen) : int32
+    local r:*Record
+    r := g.d[0].v
+    if g.w[0] >= r.rt.nfields then return S_Fail
+    mkptr(res, D_Var, r.fields[g.w[0]])
+    g.w[0] +:= 1
+    return S_Susp
+end
+
+procedure .bang_file_resume(res:*Desc, g:*Gen) : int32
+    if file_readline(g.d[0].v, res) ~= 0 then return S_Susp
+    return S_Fail
+end
+
+procedure .op_bang(res:*Desc, site:*Desc, x:*Desc) : int32
+    local xv:Desc, g:*Gen, t:word, l:*List, f:*File
+    deref(x, xv)
+    # [dialect] !n: Unicon generates 1 to n
+    if icn_compat ~= 0 & xv.dw = D_Integer then       # Unicon: !n generates 1 to n
+        return int_toby(res, site, 1, xv.v, 1)
+    if icn_compat ~= 0 & xv.dw = D_Lrgint then return S_Fail
+    t := dtype(xv)
+    if isqual(xv) = 0 & t = T_File & iand((f := xv.v).status, Fs_Dbm) ~= 0 then
+        return rt_dbm_gen(res, site, f, 1)
+    if isqual(xv) ~= 0 | t = (T_Integer | T_Lrgint | T_Real | T_Cset) then {
+        g := gen_new(bang_str_resume)
+        if isqual(xv) ~= 0 & isvar(x) ~= 0 then g.d[0] := x
+        else {
+            g.d[0] := nulldesc
+            g.d[1] := get_str(xv)
+        }
+        g.w[0] := 1
+    } else if t = T_List then {
+        g := gen_new(bang_list_resume)
+        l := xv.v
+        g.p := l.head
+        g.w[0] := 0
+    } else if t = (T_Table | T_Set) then {
+        g := gen_new(bang_table_resume)
+        g.d[0] := xv
+        g.w[0] := 0
+        g.p := table_snapshot(xv.v, addr(g.w[1]))
+    } else if t = T_Record then {
+        g := gen_new(bang_rec_resume)
+        g.d[0] := xv
+        g.w[0] := 0
+    } else if t = T_File then {
+        g := gen_new(bang_file_resume)
+        g.d[0] := xv
+    } else rt_error(116, xv)
+    return gen_start(res, site, g)
+end
+
+#---------------------------------------------------------------------------
+# ?x, =s, ^c
+#---------------------------------------------------------------------------
+
+procedure .randval() : double
+    k_random := iand(1103515245 * k_random + 453816694, 16r7FFFFFFF)
+    return 4.65661286e-10 * k_random
+end
+
+# a random integer in [0, n)
+procedure .randint(n:word) : word
+    local r:double
+    r := randval() * n
+    return r
+end
+
+procedure .op_random(res:*Desc, x:*Desc) : int32
+    local xv:Desc, n:word, i:word, t:word, r:double, s:Desc, sp:*byte, l:*List, tb:*Table
+    local b:word, e:*Telem, rec:*Record
+    deref(x, xv)
+    if isqual(xv) ~= 0 then {
+        n := xv.dw
+        if n = 0 then return S_Fail
+        substr_result(res, x, xv, randint(n) + 1, 1)
+        return S_Ret
+    }
+    t := dtype(xv)
+    if t = (T_Integer | T_Real) then {
+        if t = T_Integer then n := xv.v
+        else {
+            r := dval(xv)
+            if r < 0.0 then rt_error(205, xv)
+            n := r                         # ?r is ?integer(r), in Icon 9.5 and Unicon
+        }
+        if n < 0 then rt_error(205, xv)
+        if n = 0 then mkreal(res, randval())
+        else mkint(res, randint(n) + 1)
+        return S_Ret
+    }
+    if t = T_Cset then {
+        rt_cnv_str(xv, s)
+        n := s.dw
+        if n = 0 then return S_Fail
+        sp := s.v
+        mkstr(res, sp + randint(n), 1)
+        return S_Ret
+    }
+    if t = T_List then {
+        l := xv.v
+        if l.size = 0 then return S_Fail
+        mkptr(res, D_Var, list_elem(l, randint(l.size) + 1))
+        return S_Ret
+    }
+    if t = (T_Table | T_Set) then {
+        tb := xv.v
+        if tb.size = 0 then return S_Fail
+        i := randint(tb.size)
+        every b := 0 to tb.nbuckets - 1 do {
+            e := tb.buckets[b]
+            while \e do {
+                if i = 0 then {
+                    if tb.title = T_Set then res[0] := e.key
+                    else mkptr(res, D_Var, e.val)
+                    return S_Ret
+                }
+                i -:= 1
+                e := e.chain
+            }
+        }
+        return S_Fail
+    }
+    if t = T_Record then {
+        rec := xv.v
+        if rec.rt.nfields = 0 then return S_Fail
+        mkptr(res, D_Var, rec.fields[randint(rec.rt.nfields)])
+        return S_Ret
+    }
+    rt_error(113, xv)
+end
+
+procedure .op_refresh(res:*Desc, x:*Desc) : int32
+    local xv:Desc
+    deref(x, xv)
+    if isqual(xv) ~= 0 | dtype(xv) ~= T_Coexpr then rt_error(118, xv)
+    mkptr(res, D_Coexpr, rt_refresh(xv.v))
+    return S_Ret
+end
+
+# =s : tab(match(s))
+procedure .tabmat_resume(res:*Desc, g:*Gen) : int32
+    rt_restore_pos(g.w[0])
+    return S_Fail
+end
+
+procedure .op_tabmat(res:*Desc, site:*Desc, x:*Desc) : int32
+    local xv:Desc, s:Desc, n:word, sp:*byte, g:*Gen
+    deref(x, xv)
+    s := get_str(xv)
+    n := s.dw
+    if k_pos - 1 + n > k_subject.dw then return S_Fail
+    sp := k_subject.v
+    if n > 0 & memcmp(sp + k_pos - 1, s.v, n) ~= 0 then return S_Fail
+    g := gen_new(tabmat_resume)
+    g.w[0] := k_pos
+    mkstr(res, sp + k_pos - 1, n)
+    k_pos +:= n
+    return gen_suspend(site, g)
+end
+
+#---------------------------------------------------------------------------
+# Helpers for compiled fast paths.
+#---------------------------------------------------------------------------
+
+# raw string comparison: -1, 0, 1
+procedure .rt_strcmp(la:word, pa:*byte, lb:word, pb:*byte) : int32
+    local n:word, c:word
+    n := la
+    if lb < n then n := lb
+    if n > 0 then {
+        c := memcmp(pa, pb, n)
+        if c < 0 then return -1
+        if c > 0 then return 1
+    }
+    if la < lb then return -1
+    if la > lb then return 1
+    return 0
+end
+
+# T[k]: t is a table, the key a dereferenced value given as its two
+# words.  The same result as op_subsc, except that when the compiler has
+# shown no table can change before the variable is used (direct ~= 0), an
+# existing element is a plain variable pointing at its value, avoiding the
+# trapped variable and a second lookup.
+procedure .rt_table_subsc(res:*Desc, t:*Table, kdw:uword, kv:word, direct:int32) : int32
+    local key:Desc, e:*Telem
+    key.dw := kdw
+    key.v := kv
+    if direct ~= 0 then {
+        e := table_lookup(t, key, hashdesc(key))
+        if \e then {
+            mkptr(res, D_Var, e.val)
+            return S_Ret
+        }
+    }
+    new_tvtbl(res, t, key)
+    return S_Ret
+end

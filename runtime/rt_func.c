@@ -1,0 +1,150 @@
+/*
+ * rt_func.c -- C helpers for the I/O functions (rt_io.ticn): a line from a
+ * C stream (getc's inlined buffer access), directory entries, the
+ * directory test and wait statuses; and checks of rt.h's layouts.
+ */
+#include "rt.h"
+#include "version.h"
+
+/* icnc's version, kept in every compiled program ("strings prog") */
+__attribute__((used)) const char icnc_version[] = "icnc version " ICNC_VERSION;
+
+/* the text of &version (rt_keyword.ticn), in Icon's form */
+const char *rt_version_text = "Icon/LLVM stackless compiler (icnc), Version " ICNC_VERSION_NUMBER;
+
+#include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+/* the layouts compiled code and typed Icon depend on */
+_Static_assert(offsetof(Frame, rp) == FRAME_RP_OFF, "frame layout");
+_Static_assert(offsetof(Frame, sig) == FRAME_SIG_OFF, "frame layout");
+_Static_assert(offsetof(Frame, caller) == 16, "frame caller layout");
+_Static_assert(offsetof(Frame, retdest) == 32, "frame retdest layout");
+_Static_assert(offsetof(Frame, line) == FRAME_LINE_OFF, "frame layout");
+_Static_assert(offsetof(Frame, slots) == FRAME_SLOTS_OFF, "frame layout");
+_Static_assert(offsetof(Proc, kind) == 8, "proc kind layout");
+_Static_assert(offsetof(Proc, nparam) == 12, "proc nparam layout");
+_Static_assert(offsetof(Proc, nstatics) == 88, "proc nstatics layout");
+_Static_assert(offsetof(Proc, statics) == 96, "proc statics layout");
+_Static_assert(sizeof(StaticVar) == 24, "staticvar layout");
+_Static_assert(offsetof(Record, rt) == 16, "record rt layout");
+_Static_assert(offsetof(Record, fields) == 24, "record fields layout");
+_Static_assert(offsetof(List, size) == 8, "list size layout (Icon b_list)");
+_Static_assert(offsetof(File, status) == 16 && offsetof(File, name) == 24, "file layout (Icon b_file)");
+_Static_assert(offsetof(List, head) == 24, "list head layout");
+_Static_assert(offsetof(Lelem, next) == 8, "lelem next layout");
+_Static_assert(offsetof(Lelem, nslots) == 24, "lelem nslots layout");
+_Static_assert(offsetof(Lelem, first) == 32, "lelem first layout");
+_Static_assert(offsetof(Lelem, nused) == 40, "lelem nused layout");
+_Static_assert(offsetof(Lelem, slots) == 48, "lelem slots layout");
+_Static_assert(offsetof(Cset, bits) == 16, "cset bits layout");
+_Static_assert(sizeof(Desc) == 16, "descriptor size");
+
+/* the next entry of a directory opened for reading, at most n bytes of it */
+int
+rt_dir_next(File *f, Desc *out, word n)
+{
+    struct dirent *e = f->fp ? readdir((DIR *)f->fp) : NULL;
+    if (!e) {
+        return 0;
+    }
+    word len = (word)strlen(e->d_name);
+    *out = rt_strdup(e->d_name, len < n ? len : n);
+    return 1;
+}
+
+int
+rt_isdir(const char *name)
+{
+    struct stat sb;
+    return stat(name, &sb) == 0 && S_ISDIR(sb.st_mode);
+}
+
+/* a command's exit status, or other if it did not exit (system(), close()
+ * of a pipe) */
+word
+rt_exitstatus(int st, word other)
+{
+    return WIFEXITED(st) ? WEXITSTATUS(st) : other;
+}
+
+extern int rt_special_readline(File *f, Desc *out);
+#define SPECIAL_IN (Fs_Window | Fs_Dbm | Fs_Messaging | Fs_ODBC)
+
+int
+file_readline(File *f, Desc *out)
+{
+    if (!(f->status & Fs_Read)) {
+        Desc d = mkptr(D_File, f);
+        rt_error(212, &d);
+    }
+    if (f->status & Fs_Dir) {
+        return rt_dir_next(f, out, (word)1 << 62);
+    }
+    if (f->status & SPECIAL_IN) {
+        return rt_special_readline(f, out);
+    }
+    size_t cap = 128, n = 0;
+    char *buf = rt_alloc_atomic(cap);
+    int c, untrans = f->status & Fs_Untrans;
+    while ((c = getc(f->fp)) != EOF && c != '\n') {
+        if (c == '\r' && !untrans) {
+            /* translated mode: \r\n and lone \r also end a line */
+            int d = getc(f->fp);
+            if (d != '\n' && d != EOF) {
+                ungetc(d, f->fp);
+            }
+            break;
+        }
+        if (n + 1 >= cap) {
+            char *nb = rt_alloc_atomic(cap * 2);
+            memcpy(nb, buf, n);
+            buf = nb;
+            cap *= 2;
+        }
+        buf[n++] = (char)c;
+    }
+    if (c == EOF && n == 0) {
+        return 0;
+    }
+    *out = mkstr(buf, (word)n);
+    return 1;
+}
+
+/* a fresh copy of shared object path, for load() of a program that is
+ * already loaded (dlopen would share its globals): the copy's name in
+ * out, which is removed once loaded */
+int
+rt_temp_copy(const char *path, char *out, int n)
+{
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        return 0;
+    }
+    const char *tmp = getenv("TMPDIR");
+    snprintf(out, (size_t)n, "%s/icnc-load.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    int fd = mkstemp(out);
+    if (fd < 0) {
+        fclose(in);
+        return 0;
+    }
+    char buf[65536];
+    size_t k;
+    int ok = 1;
+    while ((k = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (write(fd, buf, k) != (ssize_t)k) {
+            ok = 0;
+            break;
+        }
+    }
+    fclose(in);
+    close(fd);
+    if (!ok) {
+        unlink(out);
+    }
+    return ok;
+}

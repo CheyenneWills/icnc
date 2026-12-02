@@ -1,0 +1,139 @@
+#
+# rt_list.ticn -- lists, in typed Icon (see compiler/sysgen.icn).
+#
+# A list is a chain of element blocks, each a circular buffer, so that
+# element addresses stay put: list_elem() and L[i] hand out pointers.
+#
+
+$include "rt_types.ticn"
+
+$define LBLK 8          # smallest block
+$define MAXBLK 1024     # largest block made by growth
+
+procedure .lelem_new(n:word) : *Lelem
+    local b:*Lelem
+    b := rt_alloc_block(sizeof(Lelem) + n * sizeof(Desc))
+    b.title := T_Lelem
+    b.nslots := n
+    b.first := 0
+    b.nused := 0
+    b.nxt := &null
+    b.prev := &null
+    return b
+end
+
+procedure .list_new(n:word, init:*Desc) : *List
+    local l:*List, i:word
+    l := rt_alloc_block(sizeof(List))
+    l.title := T_List
+    l.id := serial_list +:= 1
+    l.size := 0
+    l.head := l.tail := lelem_new(grown(n / 2))
+    if /init then init := nulldesc
+    i := 0
+    while i < n do {
+        list_put(l, init)
+        i +:= 1
+    }
+    return l
+end
+
+# a list whose first block holds exactly cap elements (list literals)
+procedure .list_new_sized(cap:word) : *List
+    local l:*List
+    l := rt_alloc_block(sizeof(List))
+    l.title := T_List
+    l.id := serial_list +:= 1
+    l.size := 0
+    if cap < 1 then cap := 1
+    l.head := l.tail := lelem_new(cap)
+    return l
+end
+
+# the size of the block that follows one of ns slots
+procedure .grown(ns:word) : word
+    ns := ns * 2
+    if ns > MAXBLK then return MAXBLK
+    if ns < LBLK then return LBLK
+    return ns
+end
+
+procedure .list_put(l:*List, v:*Desc)
+    local b:*Lelem, n:*Lelem
+    b := l.tail
+    if b.nused = b.nslots then {
+        n := lelem_new(grown(b.nslots))
+        n.prev := b
+        b.nxt := n
+        l.tail := b := n
+    }
+    b.slots[(b.first + b.nused) % b.nslots] := v
+    b.nused +:= 1
+    l.size +:= 1
+end
+
+procedure .list_push(l:*List, v:*Desc)
+    local b:*Lelem, n:*Lelem
+    b := l.head
+    if b.nused = b.nslots then {
+        n := lelem_new(grown(b.nslots))
+        n.nxt := b
+        b.prev := n
+        l.head := b := n
+    }
+    b.first := (b.first + b.nslots - 1) % b.nslots
+    b.slots[b.first] := v
+    b.nused +:= 1
+    l.size +:= 1
+end
+
+procedure .list_get(l:*List, out:*Desc) : int32
+    local b:*Lelem
+    if l.size = 0 then return 0
+    b := l.head
+    while b.nused = 0 do {
+        b := b.nxt
+        l.head := b
+        b.prev := &null
+    }
+    out[0] := b.slots[b.first]
+    b.first := (b.first + 1) % b.nslots
+    b.nused -:= 1
+    l.size -:= 1
+    if b.nused = 0 & \b.nxt then {
+        l.head := b.nxt
+        l.head.prev := &null
+    }
+    return 1
+end
+
+procedure .list_pull(l:*List, out:*Desc) : int32
+    local b:*Lelem
+    if l.size = 0 then return 0
+    b := l.tail
+    while b.nused = 0 do {
+        b := b.prev
+        l.tail := b
+        b.nxt := &null
+    }
+    out[0] := b.slots[(b.first + b.nused - 1) % b.nslots]
+    b.nused -:= 1
+    l.size -:= 1
+    if b.nused = 0 & \b.prev then {
+        l.tail := b.prev
+        l.tail.nxt := &null
+    }
+    return 1
+end
+
+# element i (from 1) of l; no bounds check
+procedure .list_elem(l:*List, i:word) : *Desc
+    local b:*Lelem
+    b := l.head
+    while \b do {
+        if i <= b.nused then return b.slots[(b.first + i - 1) % b.nslots]
+        i -:= b.nused
+        b := b.nxt
+    }
+    rt_fatal("list_elem: index out of range")
+end

@@ -1,0 +1,49 @@
+# inline scanning functions: semantics, including backtracking and
+# run-time reassignment of the built-ins
+procedure main()
+   "abcdef" ? {
+      write(tab(3), " ", &pos, " ", move(2), " ", &pos, " ", tab(0), " ", &pos)
+      write(tab(-2) | "f", " ", &pos, " ", move(-3), " ", &pos)
+      write(tab(10) | "tab fails", " ", move(10) | "move fails", " ", move(-10) | "neg fails", " ", &pos)
+      }
+   "abc" ? { (tab(2) & ="x") | write("backtracked, pos=", &pos) }
+   "abcabc" ? { every write(tab(upto('c')) || "|" || &pos) }
+   "hello world" ? {
+      every writes(upto('lo'), " "); write()
+      write(many('hel'), " ", many('xyz') | "nomany", " ", any('h'), " ", any('e') | "noany")
+      write(match("hel"), " ", match("hex") | "nomatch", " ", match(""), " ", &pos)
+      tab(0)
+      write(upto('d') | "none at end", " ", many('d') | "no many at end", " ", any('d') | "no any at end", " ", match("x") | "no match at end")
+      }
+   s := "the quick brown fox"
+   s ? while tab(upto(&letters)) do write(tab(many(&letters)))
+   "aXbXc" ? while write(tab(upto('X'))) do move(1)
+   # upto keeps the subject it started with
+   "abcabc" ? every i := upto('c') do { write(i, " ", &subject); &subject := "zzzzzzzz" }
+   # string (not cset) arguments, and explicit subjects: the normal call
+   "banana" ? write(upto("n"), " ", many("ab"), " ", any("b"))
+   write(upto('n', "banana"), " ", many('ab', "abba", 1), " ", match("ba", "banana"))
+   # reassigning the built-ins at run time must be honored
+   "abcdef" ? { tab := move; write(tab(2), " ", &pos) }
+   tab := mytab
+   "abcdef" ? write(tab(3))
+   upto := myupto
+   "abcdef" ? write(upto('e'))
+   many := 3
+   write(many('x') | "many is now an integer")
+   shadow()
+end
+
+procedure mytab(i)
+   return "mytab(" || i || ")"
+end
+
+procedure myupto(c)
+   return "myupto"
+end
+
+procedure shadow()
+   local tab
+   tab := proc("move")
+   "xyz" ? write(tab(1), " ", &pos)
+end

@@ -1,0 +1,15 @@
+# Copy to config.mk and set the Icon and Unicon that icnc is built with and
+# tested against.  Each may be a built source tree or an installation
+# prefix; leave a line out to use the tools on PATH.
+
+# Arizona Icon 9.5 (e.g. a build of https://github.com/gtownsend/icon)
+ICON_HOME = /path/to/icon
+
+# Unicon (e.g. a build of https://github.com/uniconproject/unicon, or /usr)
+UNICON_HOME = /path/to/unicon
+
+# The test suites and the IPL, if they are not inside the trees above
+# (an installed Icon or Unicon has no tests/general):
+# ICON_TESTS = /path/to/icon/tests/general
+# UNICON_TESTS = /path/to/unicon/tests/general
+# ICON_IPL = /path/to/icon/ipl

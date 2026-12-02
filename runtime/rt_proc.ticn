@@ -1,0 +1,864 @@
+#
+# rt_proc.ticn -- the procedure machinery, in typed Icon (see
+# compiler/sysgen.icn): the control stack, string scanning environments,
+# frames, invocation, return/fail/suspend, co-expressions, and calling
+# Icon code from C.
+#
+# Every Icon procedure activation is a heap Frame.  Compiled code for a
+# procedure is a step function: it switches on the frame's resume point
+# and runs until it must transfer control, which it does with a
+# guaranteed tail call to the frame these procedures return.
+#
+
+$include "rt_types.ticn"
+
+$define E_Pcall  67           # event codes (rt_load.ticn)
+$define E_Psusp  163
+$define E_Presum 164
+$define E_Pret   165
+$define E_Pfail  166
+
+$define CS_Mark   0
+$define CS_Gen    1
+$define CS_Bscan  2
+$define CS_Escan  3
+$define P_Icon    0
+$define P_Builtin 1
+$define P_Record  2
+$define PF_Raw    1
+$define PF_Extern 2
+$define T_Frame   30
+$define D_Frame   16rB00000000000001E
+$define FRAME_SLOTS 80
+$define CSENTRY     24
+$define TRACE_ACT   0
+$define TRACE_RET   1
+$define TRACE_FAIL  2
+
+external k_subject : Desc
+external k_level : word
+external k_trace : word
+external k_current : *CoExpr
+external k_main : *CoExpr
+external serial_coexpr : word
+external rt_curframe : *Frame
+external rt_errbuf : [5]*byte
+external rt_fatal(*byte) : noreturn
+external rt_alloc_frame(uword) : *Frame
+external rt_alloc_frame_z(uword, uword) : *Frame
+external rt_free_frame(*Frame)
+external rt_alloc_actrecs(uword) : *ActRec
+external rt_call_extern(*Proc, *Desc, int32, *Desc) : int32
+external rt_builtin_lookup(*Desc) : *Proc
+external rt_opproc(*Desc, int32) : *Proc
+external rt_trace_call(*Frame, *Frame)
+external rt_trace_resume(*Frame, *Frame)
+external rt_trace_exit(*Frame, *byte, *Desc)
+external rt_cotrace(*Frame, *CoExpr, *CoExpr, int32, *Desc)
+external bi_cofail : Proc
+external rt_block(*Frame, word) : *Frame
+external rt_thread_end(*Frame, *Desc, int32) : *Frame
+external rt_ncallproc : word
+external rt_setprog(*Prog)
+external rt_evon : int32
+external rt_event(*Frame, int32, *Desc) : *Frame
+external rt_evget(*Frame, int32, *Desc, *Desc, int32) : *Frame
+external bi_EvGet : Proc
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external isvar(*Desc) : int32
+
+inline cs_push, push_index, swap_scan, inframe, leave_scan, drop_site, deref_arg
+
+#---------------------------------------------------------------------------
+# The control stack.  It mirrors the interpreter's expression frames
+# (marks) and generator frames, but holds only control information:
+# operand values live in dedicated frame slots, so nothing is copied.
+#---------------------------------------------------------------------------
+
+procedure .cs_push(f:*Frame) : *CsEntry
+    local e:*CsEntry
+    if f.csp >= f.cscap then rt_fatal("control stack overflow")
+    e := f.cs[f.csp]
+    f.csp +:= 1
+    return e
+end
+
+procedure .push_entry(f:*Frame, kind:word, id:word) : *CsEntry
+    local e:*CsEntry
+    e := cs_push(f)
+    e.kind := kind
+    e.id := id
+    e.efp := f.efp
+    e.gfp := f.gfp
+    return e
+end
+
+# the index of entry e in f's control stack
+procedure .cs_index(f:*Frame, e:*CsEntry) : word
+    return (e - f.cs) / CSENTRY
+end
+
+# push an entry, returning its index.  These helpers are inlined into
+# every procedure, and typed code carries no type-based alias information:
+# so each reads the frame's fields once, before storing anything, and
+# keeps the index rather than recomputing it from the entry's address.
+procedure .push_index(f:*Frame, kind:word, id:word) : word
+    local n:word, e:*CsEntry, efp:word, gfp:word
+    n := f.csp
+    if n >= f.cscap then rt_fatal("control stack overflow")
+    efp := f.efp
+    gfp := f.gfp
+    e := f.cs[n]
+    e.kind := kind
+    e.id := id
+    e.efp := efp
+    e.gfp := gfp
+    f.csp := n + 1
+    return n
+end
+
+procedure .rt_mark(f:*Frame, id:int32)
+    f.efp := push_index(f, CS_Mark, id)
+    f.gfp := -1
+end
+
+# exchange &subject and &pos with the two slots saved at slot
+procedure .swap_scan(f:*Frame, slot:int32)
+    local save:*Desc, t:Desc, p:word
+    save := f.slots[slot]
+    t := k_subject
+    k_subject := save[0]
+    save[0] := t
+    p := k_pos
+    k_pos := save[1].v
+    mkint(save[1], p)
+end
+
+# discard the control entries above index top, undoing scanning
+# environments the way the interpreter's generator unwinding does
+procedure .cs_unwind(f:*Frame, top:int32)
+    local i:word, e:*CsEntry, save:*Desc
+    i := f.csp - 1
+    while i > top do {
+        e := f.cs[i]
+        if e.kind = CS_Escan then {
+            swap_scan(f, e.aux)
+            if f.scan_saved < 0 then f.scan_saved := e.aux
+        } else if e.kind = CS_Bscan then {
+            save := f.slots[e.aux]
+            k_subject := save[0]
+            k_pos := save[1].v
+            if f.scan_saved = e.aux then f.scan_saved := -1
+        }
+        i -:= 1
+    }
+end
+
+procedure .rt_unmark(f:*Frame)
+    local m:*CsEntry, top:word, gfp:word, efp:word
+    top := f.efp
+    m := f.cs[top]
+    gfp := m.gfp
+    efp := m.efp
+    if f.csp - 1 > top then cs_unwind(f, top)
+    f.csp := top
+    f.gfp := gfp
+    f.efp := efp
+end
+
+# failure: resume the latest generator, or leave the expression frame
+# and fail to its label; next if there is none
+procedure .rt_efail(f:*Frame, nxt:int32) : int32
+    local g:*CsEntry, m:*CsEntry, top:word, id:word, efp:word, gfp:word
+    repeat {
+        top := f.gfp
+        if top >= 0 then {
+            g := f.cs[top]
+            id := g.id
+            efp := g.efp
+            gfp := g.gfp
+            f.csp := top
+            f.efp := efp
+            f.gfp := gfp
+            return id
+        }
+        top := f.efp
+        if top < 0 then return nxt
+        m := f.cs[top]
+        id := m.id
+        efp := m.efp
+        gfp := m.gfp
+        f.csp := top
+        f.gfp := gfp
+        f.efp := efp
+        if id ~= 0 then return id
+    }
+end
+
+procedure .rt_pushgen(f:*Frame, id:int32)
+    f.gfp := push_index(f, CS_Gen, id)
+end
+
+procedure .rt_esusp(f:*Frame, id:int32)
+    local efp:word
+    efp := f.cs[f.efp].efp
+    f.gfp := push_index(f, CS_Gen, id)
+    f.efp := efp
+end
+
+procedure .rt_chfail(f:*Frame, id:int32)
+    f.cs[f.efp].id := id
+end
+
+procedure .rt_limit(f:*Frame, counter:*Desc, src:*Desc) : int32
+    local v:Desc, i:word
+    deref(src, v)
+    if rt_cnv_int(v, addr(i)) = 0 then rt_error(101, v)
+    if i < 0 then rt_error(205, v)
+    mkint(counter, i)
+    if i = 0 then return S_Fail
+    return S_Ret
+end
+
+procedure .rt_lsusp(f:*Frame, counter:*Desc)
+    counter.v -:= 1
+    if counter.v > 0 then {
+        if f.gfp < 0 then f.gfp := f.cs[f.efp].gfp
+        f.efp := f.cs[f.efp].efp
+    } else rt_unmark(f)
+end
+
+#---------------------------------------------------------------------------
+# String scanning.  The two slots at slot hold the outer &subject, &pos.
+#---------------------------------------------------------------------------
+
+procedure .rt_bscan(f:*Frame, subj:*Desc, slot:int32, r:int32) : int32
+    local s:Desc, v:Desc, save:*Desc, n:word
+    deref(subj, v)
+    if rt_cnv_str(v, s) = 0 then rt_error(103, v)
+    save := f.slots[slot]
+    save[0] := k_subject
+    mkint(save[1], k_pos)
+    k_subject := s
+    k_pos := 1
+    if f.scan_saved < 0 then f.scan_saved := slot
+    n := push_index(f, CS_Bscan, r)
+    f.cs[n].aux := slot
+    f.gfp := n
+    return S_Ret
+end
+
+procedure .rt_bscan_resume(f:*Frame, slot:int32)
+    local save:*Desc
+    save := f.slots[slot]
+    k_subject := save[0]
+    k_pos := save[1].v
+    if f.scan_saved = slot then f.scan_saved := -1
+end
+
+procedure .rt_escan(f:*Frame, slot:int32, r:int32)
+    local n:word
+    swap_scan(f, slot)
+    if f.scan_saved = slot then f.scan_saved := -1
+    n := push_index(f, CS_Escan, r)
+    f.cs[n].aux := slot
+    f.gfp := n
+end
+
+procedure .rt_escan_resume(f:*Frame, slot:int32)
+    swap_scan(f, slot)
+    if f.scan_saved < 0 then f.scan_saved := slot
+end
+
+#---------------------------------------------------------------------------
+# Frames.
+#---------------------------------------------------------------------------
+
+procedure .frame_size(nslots:word, ncs:word) : uword
+    return FRAME_SLOTS + nslots * sizeof(Desc) + ncs * CSENTRY
+end
+
+procedure .rt_newframe(p:*Proc) : *Frame
+    local f:*Frame, i:word
+    # no clearing: every header field is set here, parameters and locals
+    # are initialized below, and the code generator writes every temporary
+    # slot before reading it (a stale temporary can only make the collector
+    # retain something a little longer)
+    f := rt_alloc_frame_z(frame_size(p.nslots, p.ncs), 0)
+    f.code := p.code
+    f.rp := 0
+    f.sig := 0
+    f.caller := &null
+    f.retdest := &null
+    f.line := 0
+    f.level := 0
+    f.proc := p
+    f.cs := f + FRAME_SLOTS + p.nslots * sizeof(Desc)
+    f.efp := -1
+    f.gfp := -1
+    f.csp := 0
+    f.cscap := p.ncs
+    f.scan_saved := -1
+    f.nslots := p.nslots
+    every i := 0 to p.nlocals - 1 do f.slots[i] := nulldesc
+    return f
+end
+
+procedure .frame_clone(f:*Frame) : *Frame
+    local sz:uword, n:*Frame
+    sz := frame_size(f.nslots, f.cscap)
+    n := rt_alloc_frame(sz)
+    memcpy(n, f, sz)
+    n.cs := n + FRAME_SLOTS + n.nslots * sizeof(Desc)
+    return n
+end
+
+# p is in f's slots
+procedure .inframe(f:*Frame, p:*byte) : int32
+    if p >= f.slots[0] & p < f.slots[f.nslots] then return 1
+    return 0
+end
+
+# an argument, dereferenced, into dst
+procedure .deref_arg(dst:*Desc, a:*Desc)
+    local v:*Desc
+    if a.dw = D_Var then a := (v := a.v)
+    if isvar(a) ~= 0 then deref(a, dst)
+    else dst[0] := a
+end
+
+procedure .make_record(p:*Proc, n:word, args:*Desc, res:*Desc)
+    local rt:*RecType, r:*Record, i:word
+    rt := p.rec
+    r := rt_alloc_block(sizeof(Record) + rt.nfields * sizeof(Desc))
+    r.title := T_Record
+    r.rt := rt
+    r.id := rt.serial +:= 1
+    every i := 0 to rt.nfields - 1 do {
+        if i < n then deref_arg(r.fields[i], args[i])
+        else r.fields[i] := nulldesc
+    }
+    mkptr(res, D_Record, r)
+end
+
+#---------------------------------------------------------------------------
+# Invocation.
+#---------------------------------------------------------------------------
+
+# string invocation: "write"(x), "+"(1, 2), ...
+procedure .str2proc(s:*Desc, nargs:int32) : *Proc
+    local i:word, nm:*byte, v:*Desc, p:*Proc
+    every i := 0 to icn_nglobals - 1 do {
+        nm := icn_globals[i].name
+        if strlen(nm) = s.dw & memcmp(nm, s.v, s.dw) = 0 then {
+            v := icn_globals[i].var
+            if isqual(v) = 0 & dtype(v) = T_Proc then return v.v
+            return &null
+        }
+    }
+    p := rt_builtin_lookup(s)
+    if \p then return p
+    return rt_opproc(s, nargs)
+end
+
+procedure .call_frame(f:*Frame, nf:*Frame, res:*Desc, site:*Desc, k:int32) : *Frame
+    nf.caller := f
+    nf.retdest := res
+    site.dw := D_Frame
+    site.v := nf
+    f.rp := k
+    return nf
+end
+
+#
+# Invoke argv0[0] on argv0[1..n] (n < 0: apply argv0[0] ! argv0[1]).
+# Returns a frame to transfer to, or null with f.sig set when the call
+# completed natively.
+#
+procedure .rt_invoke(f:*Frame, argv0:*Desc, n:int32, res:*Desc, site:*Desc, k:int32) : *Frame
+    local args:*Desc, fp:*Desc, fn:Desc, p:*Proc, nf:*Frame, i:word, x:Desc, l:*List
+    local a:*Desc, b:*Lelem, j:word, r:*Record, m:*Method, sel:word, np:word, fixed:word
+    local v:Desc, tmp:*Desc
+    args := argv0[1]
+    # the fast path: an Icon procedure called with exactly its declared
+    # number of arguments, tracing off; a record constructor
+    fp := argv0[0]
+    if fp.dw = D_Var then fp := (a := fp.v)
+    if fp.dw = D_Proc & k_trace = 0 then {
+        p := fp.v
+        if p.kind = P_Icon & n >= 0 & p.nparam = n then {
+            nf := rt_newframe(p)
+            every i := 0 to n - 1 do deref_arg(nf.slots[i], args[i])
+            k_level +:= 1
+            call_frame(f, nf, res, site, k)
+            if rt_evon ~= 0 then return rt_event(nf, E_Pcall, fp)    # a monitored program
+            return nf
+        }
+        if p.kind = P_Record & n >= 0 then {
+            make_record(p, n, args, res)
+            site.dw := D_Null
+            f.sig := S_Ret
+            return &null
+        }
+        # an ordinary built-in function: its arguments dereferenced
+        if p.kind = P_Builtin & p.flags = 0 & n >= 0 & p ~= bi_cofail & p ~= bi_EvGet then {
+            tmp := stack_alloc((n + 1) * sizeof(Desc))
+            every i := 0 to n - 1 do deref(args[i], tmp[i])
+            site.dw := D_Null
+            f.sig := p.bfn(res, n, tmp, site)
+            if f.sig = S_Block then return rt_block(f, k)
+            return &null
+        }
+    }
+    deref(argv0[0], fn)
+
+    if n < 0 then {                              # fn ! x
+        deref(args[0], x)
+        if isqual(x) = 0 & dtype(x) = T_List then {
+            l := x.v
+            a := rt_alloc_descs((l.size + 1) * sizeof(Desc))
+            i := 1
+            b := l.head
+            while \b do {
+                every j := 0 to b.nused - 1 do {
+                    a[i] := b.slots[(b.first + j) % b.nslots]
+                    i +:= 1
+                }
+                b := b.nxt
+            }
+            a[0] := fn
+            return rt_invoke(f, a, l.size, res, site, k)
+        }
+        if isqual(x) = 0 & dtype(x) = T_Record then {
+            r := x.v
+            a := rt_alloc_descs((r.rt.nfields + 1) * sizeof(Desc))
+            every i := 0 to r.rt.nfields - 1 do a[1 + i] := r.fields[i]
+            a[0] := fn
+            return rt_invoke(f, a, r.rt.nfields, res, site, k)
+        }
+        rt_error(126, x)
+    }
+
+    if fn.dw = D_Method then {
+        # a bound method: the object becomes the first argument
+        m := fn.v
+        a := stack_alloc((n + 2) * sizeof(Desc))
+        a[0] := m.proc
+        a[1] := m.self
+        every i := 0 to n - 1 do a[2 + i] := args[i]
+        return rt_invoke(f, a, n + 1, res, site, k)
+    }
+    if isqual(fn) ~= 0 | dtype(fn) ~= T_Proc then {
+        if isqual(fn) ~= 0 then {
+            p := str2proc(fn, n)
+            if \p then {
+                mkptr(fn, D_Proc, p)
+                return invoke_proc(f, p, args, n, res, site, k)
+            }
+        }
+        if isqual(fn) = 0 & dtype(fn) ~= T_Integer & dtype(fn) ~= T_Real then rt_error(106, fn)
+        if rt_cnv_int(fn, addr(i)) = 0 then rt_error(106, fn)
+        # mutual evaluation: select argument i
+        if i > 0 then sel := i else sel := n + i + 1
+        if sel < 1 | sel > n then {
+            f.sig := S_Fail
+            return &null
+        }
+        res[0] := args[sel - 1]
+        f.sig := S_Ret
+        return &null
+    }
+    return invoke_proc(f, fn.v, args, n, res, site, k)
+end
+
+procedure .invoke_proc(f:*Frame, p:*Proc, args:*Desc, n:word, res:*Desc, site:*Desc, k:int32) : *Frame
+    local nf:*Frame, np:word, i:word, fixed:word, l:*List, v:Desc, tmp:*Desc
+    if p.kind = P_Icon then {
+        nf := rt_newframe(p)
+        np := p.nparam
+        if np >= 0 then {
+            i := 0
+            while i < np & i < n do {
+                deref(args[i], nf.slots[i])
+                i +:= 1
+            }
+        } else {
+            fixed := -np - 1
+            i := 0
+            while i < fixed & i < n do {
+                deref(args[i], nf.slots[i])
+                i +:= 1
+            }
+            l := list_new(0, &null)
+            i := fixed
+            while i < n do {
+                deref(args[i], v)
+                list_put(l, v)
+                i +:= 1
+            }
+            mkptr(nf.slots[fixed], D_List, l)
+        }
+        call_frame(f, nf, res, site, k)
+        if k_trace ~= 0 then rt_trace_call(f, nf)
+        k_level +:= 1
+        if rt_evon ~= 0 then {                         # a monitored program
+            mkptr(v, D_Proc, p)
+            return rt_event(nf, E_Pcall, v)
+        }
+        return nf
+    }
+    if p.kind = P_Builtin then {
+        if p = bi_cofail then {
+            site.dw := D_Null
+            return rt_cofail_call(f, n, args, res, k)
+        }
+        if p = bi_EvGet then {
+            site.dw := D_Null
+            return rt_evget(f, n, args, res, k)
+        }
+        tmp := stack_alloc((n + 1) * sizeof(Desc))
+        if iand(p.flags, PF_Extern) ~= 0 then {
+            every i := 0 to n - 1 do deref(args[i], tmp[i])
+            site.dw := D_Null
+            f.sig := rt_call_extern(p, res, n, tmp)
+            return &null
+        }
+        if iand(p.flags, PF_Raw) ~= 0 then every i := 0 to n - 1 do tmp[i] := args[i]
+        else every i := 0 to n - 1 do deref(args[i], tmp[i])
+        site.dw := D_Null
+        f.sig := p.bfn(res, n, tmp, site)
+        if f.sig = S_Block then return rt_block(f, k)        # the thread waits
+        return &null
+    }
+    if p.kind = P_Record then {
+        make_record(p, n, args, res)
+        f.sig := S_Ret
+        return &null
+    }
+    rt_fatal("invoke: bad procedure kind")
+end
+
+procedure .rt_resume(f:*Frame, res:*Desc, site:*Desc, k:int32) : *Frame
+    local nf:*Frame, v:Desc
+    if site.dw = D_Frame then {
+        nf := site.v
+        nf.caller := f
+        nf.retdest := res
+        f.rp := k
+        if k_trace ~= 0 then rt_trace_resume(f, nf)
+        k_level +:= 1
+        if rt_evon ~= 0 & \nf.proc then {
+            mkptr(v, D_Proc, nf.proc)
+            return rt_event(nf, E_Presum, v)
+        }
+        return nf
+    }
+    f.sig := rt_genresume(res, site)
+    return &null
+end
+
+procedure .rt_genresume(res:*Desc, site:*Desc) : int32
+    local g:*Gen
+    if site.dw ~= D_Gen then rt_fatal("resume: no generator state")
+    g := site.v
+    return g.resume(res, g)
+end
+
+procedure .gen_new(fn:GenResume) : *Gen
+    local g:*Gen
+    g := rt_alloc_block(sizeof(Gen))
+    g.title := T_Gen
+    g.resume := fn
+    return g
+end
+
+#---------------------------------------------------------------------------
+# Return, failure, suspension.
+#---------------------------------------------------------------------------
+
+# dereference a result that refers to the returning frame's own locals
+procedure .retderef(f:*Frame, v:*Desc)
+    local tv:*Tvsubs
+    if isvar(v) = 0 then return
+    if iand(v.dw, F_Typecode) = 0 then {
+        if inframe(f, v.v) ~= 0 then deref(v, v)
+    } else if dtype(v) = T_Tvsubs then {
+        tv := v.v
+        if isvar(tv.var) ~= 0 & iand(tv.var.dw, F_Typecode) = 0 & inframe(f, tv.var.v) ~= 0 then
+            deref(v, v)
+    }
+end
+
+procedure .leave_scan(f:*Frame)
+    local save:*Desc
+    if f.scan_saved >= 0 then {
+        save := f.slots[f.scan_saved]
+        k_subject := save[0]
+        k_pos := save[1].v
+        f.scan_saved := -1
+    }
+end
+
+# a returned or failed callee is dead: drop the caller's reference to it
+# (by convention the call-site slot immediately follows the result slot)
+procedure .drop_site(f:*Frame)
+    local site:*Desc
+    site := f.retdest[1]
+    if site.dw = D_Frame & site.v = f then site[0] := nulldesc
+end
+
+# copy an argument into a new frame's slot, dereferencing it (the
+# compiled call fast path)
+procedure .rt_argcopy(dst:*Desc, src:*Desc)
+    deref_arg(dst, src)
+end
+
+procedure .rt_pret(f:*Frame, val:*Desc) : *Frame
+    local v:Desc, c:*Frame
+    v := val
+    retderef(f, v)
+    leave_scan(f)
+    k_level -:= 1
+    if k_trace ~= 0 then rt_trace_exit(f, " returned ", v)
+    drop_site(f)
+    f.retdest[0] := v
+    c := f.caller
+    c.sig := S_Ret
+    rt_free_frame(f)                   # dead: recycle it
+    if rt_evon ~= 0 then return rt_event(c, E_Pret, v)
+    return c
+end
+
+procedure .rt_pfail(f:*Frame) : *Frame
+    local c:*Frame, v:Desc
+    leave_scan(f)
+    k_level -:= 1
+    if k_trace ~= 0 & \f.proc then rt_trace_exit(f, " failed", &null)
+    if \f.retdest then drop_site(f)
+    c := f.caller
+    c.sig := S_Fail
+    if rt_evon ~= 0 & \f.proc then {
+        mkptr(v, D_Proc, f.proc)
+        rt_free_frame(f)
+        return rt_event(c, E_Pfail, v)
+    }
+    if \f.proc then rt_free_frame(f)    # dead: recycle it
+    return c
+end
+
+procedure .rt_psusp(f:*Frame, val:*Desc, r:int32) : *Frame
+    local v:Desc, c:*Frame
+    v := val
+    retderef(f, v)
+    if f.scan_saved >= 0 then swap_scan(f, f.scan_saved)
+    k_level -:= 1
+    if k_trace ~= 0 then rt_trace_exit(f, " suspended ", v)
+    f.retdest[0] := v
+    f.rp := r
+    c := f.caller
+    c.sig := S_Susp
+    if rt_evon ~= 0 then return rt_event(c, E_Psusp, v)
+    return c
+end
+
+procedure .rt_psusp_resume(f:*Frame)
+    if f.scan_saved >= 0 then swap_scan(f, f.scan_saved)
+end
+
+#---------------------------------------------------------------------------
+# Co-expressions.  Stackless: a co-expression is just the frame where it
+# is paused, so a switch is a pointer swap.
+#---------------------------------------------------------------------------
+
+procedure .rt_create(f:*Frame, entry:int32, xslot:int32, res:*Desc)
+    local c:*CoExpr, nf:*Frame
+    c := rt_alloc_block(sizeof(CoExpr))
+    c.title := T_Coexpr
+    c.id := serial_coexpr +:= 1
+    c.prog := k_current.prog
+    nf := frame_clone(f)
+    nf.rp := entry
+    nf.efp := -1
+    nf.gfp := -1
+    nf.csp := 0
+    nf.caller := &null
+    nf.retdest := &null
+    nf.scan_saved := -1
+    c.pristine := frame_clone(nf)
+    c.cur := nf
+    c.xslot := xslot
+    c.tvalloc := nf.slots[xslot]
+    mkptr(res, D_Coexpr, c)
+end
+
+# a becomes ce's activator
+procedure .pushact(ce:*CoExpr, a:*CoExpr)
+    local nc:word, n:*ActRec
+    if ce.nact > 0 & ce.astk[ce.nact - 1].ce = a then ce.astk[ce.nact - 1].count +:= 1
+    else {
+        if ce.nact >= ce.actcap then {
+            nc := ce.actcap * 2
+            if nc = 0 then nc := 4
+            n := rt_alloc_actrecs(nc * sizeof(ActRec))
+            if ce.nact > 0 then memcpy(n, ce.astk, ce.nact * sizeof(ActRec))
+            ce.astk := n
+            ce.actcap := nc
+        }
+        ce.astk[ce.nact].ce := a
+        ce.astk[ce.nact].count := 1
+        ce.nact +:= 1
+    }
+    ce.activator := a
+end
+
+procedure .popact(ce:*CoExpr) : *CoExpr
+    local r:*ActRec, a:*CoExpr
+    if ce.nact = 0 then rt_fatal("co-expression has no activator")
+    r := ce.astk[ce.nact - 1]
+    a := r.ce
+    r.count -:= 1
+    if r.count = 0 then ce.nact -:= 1
+    if ce.nact > 0 then ce.activator := ce.astk[ce.nact - 1].ce
+    else ce.activator := &null
+    return a
+end
+
+procedure .rt_refresh(old:*CoExpr) : *CoExpr
+    local c:*CoExpr
+    if old = k_main then rt_error(215, &null)
+    c := rt_alloc_block(sizeof(CoExpr))
+    c[0] := old
+    c.id := serial_coexpr +:= 1
+    c.size := 0
+    c.activator := &null
+    c.astk := &null
+    c.nact := 0
+    c.actcap := 0
+    c.cur := frame_clone(old.pristine)
+    c.tstate := c.isthread := c.joined := 0             # a fresh co-expression, not a thread
+    c.tnext := c.tall := c.tcur := &null
+    c.inbox := c.outbox := c.wq := c.wval := c.tsubj := nulldesc
+    c.tvalloc := c.cur.slots[old.xslot]
+    return c
+end
+
+# switch from the current co-expression (paused in f at resume point k,
+# expecting its next value in res) to D; D's frame sees signal sig
+procedure .switch_to(f:*Frame, D:*CoExpr, res:*Desc, k:int32, sig:int32) : *Frame
+    local C:*CoExpr, nf:*Frame
+    C := k_current
+    C.cur := f
+    f.rp := k
+    C.tvalloc := res
+    if D.prog ~= C.prog then rt_setprog(D.prog)      # into or out of a loaded program
+    k_current := D
+    nf := D.cur
+    nf.sig := sig
+    return nf
+end
+
+procedure .rt_coact(f:*Frame, val:*Desc, ce:*Desc, res:*Desc, k:int32) : *Frame
+    local c:Desc, v:Desc, D:*CoExpr
+    deref(ce, c)
+    if isqual(c) ~= 0 | dtype(c) ~= T_Coexpr then rt_error(118, c)
+    v := val
+    retderef(f, v)
+    D := c.v
+    if k_trace ~= 0 then rt_cotrace(f, k_current, D, TRACE_ACT, v)
+    pushact(D, k_current)
+    if \D.tvalloc then D.tvalloc[0] := v
+    D.tvalloc := &null
+    return switch_to(f, D, res, k, S_Ret)
+end
+
+# cofail(ce): transfer to ce (default: the activator), which sees its
+# pending activation fail
+procedure .rt_cofail_call(f:*Frame, n:int32, args:*Desc, res:*Desc, k:int32) : *Frame
+    local c:Desc, D:*CoExpr
+    c := nulldesc
+    if n > 0 then deref(args[0], c)
+    if c.dw = D_Null then {
+        if /k_current.activator then rt_error(118, c)
+        mkptr(c, D_Coexpr, k_current.activator)
+    }
+    if isqual(c) ~= 0 | dtype(c) ~= T_Coexpr then rt_error(118, c)
+    D := c.v
+    if k_trace ~= 0 then rt_cotrace(f, k_current, D, TRACE_FAIL, &null)
+    pushact(D, k_current)
+    D.tvalloc := &null
+    return switch_to(f, D, res, k, S_Fail)
+end
+
+procedure .rt_coret(f:*Frame, val:*Desc, r:int32) : *Frame
+    local v:Desc, C:*CoExpr, A:*CoExpr
+    v := val
+    retderef(f, v)
+    C := k_current
+    if C.nact = 0 & C.isthread ~= 0 then return rt_thread_end(f, v, 1)
+    A := popact(C)
+    if k_trace ~= 0 then rt_cotrace(f, C, A, TRACE_RET, v)
+    C.size +:= 1
+    if \A.tvalloc then A.tvalloc[0] := v
+    A.tvalloc := &null
+    return switch_to(f, A, &null, r, S_Ret)
+end
+
+procedure .rt_cofail(f:*Frame, r:int32) : *Frame
+    local C:*CoExpr, A:*CoExpr
+    C := k_current
+    if C.nact = 0 & C.isthread ~= 0 then return rt_thread_end(f, &null, 0)
+    A := popact(C)
+    if k_trace ~= 0 then rt_cotrace(f, C, A, TRACE_FAIL, &null)
+    A.tvalloc := &null
+    return switch_to(f, A, &null, r, S_Fail)
+end
+
+#---------------------------------------------------------------------------
+# Calling Icon code from C (signal handlers, pattern callbacks, external
+# functions).  The callee runs on top of the current native stack: its
+# frame's caller is a sentinel whose step function simply returns, so the
+# chain of tail calls unwinds back here when the callee returns or fails.
+# The sentinel's caller is the interrupted frame, which keeps that frame
+# (and everything it can reach) alive across collections in the callee.
+#---------------------------------------------------------------------------
+
+procedure .nest_step(f:*Frame)
+end
+
+procedure .rt_callproc(proc:*Desc, n:int32, args:*Desc, res:*Desc) : int32
+    local outer:*Frame, eb:[5]*byte, level:word, ns:word, s:*Frame, i:word, f:*Frame
+    local sig:word, r:Desc
+    outer := rt_curframe
+    memcpy(eb, rt_errbuf, 5 * WordSize)
+    level := k_level
+    ns := n + 3
+    s := rt_alloc_frame(FRAME_SLOTS + ns * sizeof(Desc))
+    memset(s, 0, FRAME_SLOTS)
+    s.code := nest_step
+    s.caller := outer
+    s.nslots := ns
+    s.efp := -1
+    s.gfp := -1
+    s.scan_saved := -1
+    if \outer then s.line := outer.line
+    s.slots[0] := proc
+    every i := 0 to n - 1 do s.slots[1 + i] := args[i]
+    s.slots[n + 1] := nulldesc
+    s.slots[n + 2] := nulldesc
+    s.sig := S_Fail
+    rt_ncallproc +:= 1                   # no thread switches on this native stack
+    f := rt_invoke(s, s.slots[0], n, s.slots[n + 1], s.slots[n + 2], 0)
+    if \f then f.code(f)
+    rt_ncallproc -:= 1
+    sig := s.sig
+    r := s.slots[n + 1]
+    rt_curframe := outer
+    k_level := level
+    memcpy(rt_errbuf, eb, 5 * WordSize)
+    if sig = S_Fail then return S_Fail
+    if \res then deref(r, res)
+    return S_Ret
+end

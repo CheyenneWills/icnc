@@ -1,0 +1,22 @@
+co-expression co-expression_1(0)
+event 67 procedure main
+child running 1 "x"
+parent? co-expression_1(1)
+event 67 procedure f
+event 67 procedure f
+event 67 procedure f
+event 67 procedure f
+event 166 procedure f
+event 165 1
+event 165 3
+event 165 6
+6
+event 165 "child result"
+event 88 0
+11 events; source co-expression_1(1)
+child running 0 
+parent? &null
+6
+result: "child result"
+again: fails
+"child"

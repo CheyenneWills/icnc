@@ -1,0 +1,727 @@
+#
+# rt_thread.ticn -- Unicon's threads, in typed Icon (see compiler/sysgen.icn):
+# spawn (and the thread reserved word), wait, mutexes, condition
+# variables, the message queues (@>, <@, @>>, <<@) and Attrib.
+#
+# Threads are green threads: each is a co-expression, and the runtime
+# switches between them (a pointer swap, as for co-expressions) when one
+# blocks and, for preemption, at the safe points compiled code already
+# has (procedure entry, resumption, backtracking and, in a program that
+# starts threads, loop heads).  A timer (rt_timeslice, rt_posix.c) asks
+# for a switch every 10ms of CPU time.  So threads run concurrently but
+# never in parallel: a built-in operation is never interrupted, which
+# makes every operation on a shared structure atomic, and blocking
+# system calls (read, for example) block every thread.
+#
+# A thread's state is in its co-expression block (rt.h): tstate is 0 for
+# an ordinary co-expression, else T_Run, T_Block or T_Done.  &main is the
+# main thread once threads are used.
+#
+
+$include "rt_types.ticn"
+
+$define T_Run   1
+$define T_Block 2
+$define T_Done  3
+
+# what a blocked thread waits for (wkind)
+$define W_Lock  1           # a mutex (wid); wcount: the recursion count to restore
+$define W_Cond  2           # a condition variable (wid)
+$define W_Join  3           # a thread to finish (wval)
+$define W_Recv  4           # a message on the queue wq
+$define W_Send  5           # room on the queue wq for wval
+$define W_Delay 6           # a deadline
+
+$define QLIMIT 1024         # default inbox and outbox limits
+
+# Attrib() codes (Unicon's threadh.icn)
+$define INBOX_SIZE   1002
+$define OUTBOX_SIZE  1003
+$define INBOX_LIMIT  1004
+$define OUTBOX_LIMIT 1005
+
+record .Mtx(owner:*CoExpr, count:word, head:*CoExpr, tail:*CoExpr)
+record .Cv(mtx:word, head:*CoExpr, tail:*CoExpr)
+record .Timespec(sec:word, nsec:word)
+signature .Marker()
+
+external k_current : *CoExpr
+external k_main : *CoExpr
+external k_subject : Desc
+external k_pos : word
+external k_level : word
+external rt_gc_pending : int32
+external rt_sigpending : uword
+external clock_gettime(int32, *Timespec) : int32
+external nanosleep(*Timespec, *Timespec) : int32
+external realloc(*byte, uword) : *byte
+external rt_gc_collect(*Frame)
+external rt_gc_needed() : int32
+external rt_dispatch_signals()
+external rt_add_marker(Marker)
+external mark_desc(*Desc)
+external mark_ptr(*byte)
+external rt_timeslice(int32)
+external rt_setprog(*Prog)
+external rt_posix_wait(*Desc, int32, *Desc, *Desc) : int32
+external list_new(word, *Desc) : *List
+external list_put(*List, *Desc)
+external list_get(*List, *Desc) : int32
+external table_new(int32, *Desc) : *Table
+external table_lookup(*Table, *Desc, uword) : *Telem
+external table_insert(*Table, *Desc, *Desc) : *Telem
+external hashdesc(*Desc) : uword
+external get_int(*Desc) : word
+external mkint(*Desc, word)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external arg(int32, *Desc, word) : *Desc
+external nullarg(int32, *Desc, word) : int32
+
+global curthread:*CoExpr                  # the running thread (once threads are used)
+global runhead:*CoExpr, runtail:*CoExpr   # the runnable threads, in order
+global allthreads:*CoExpr                 # every live thread, through tall
+global nthreads:word                      # live threads other than &main
+global rt_preempt:int32                   # set by the time-slice timer
+global rt_ncallproc:word                  # Icon calls nested on the native stack
+global mtxs:*Mtx, nmtx:word, capmtx:word  # mutexes, by id 1, 2, ...
+global cvs:*Cv, ncv:word, capcv:word      # condition variables, by id -1, -2, ...
+global shared:Desc                        # structure -> its mutex id (mutex(S))
+
+private wake_expired, now_ms, enqueue, dequeue, unlink, switch_out, schedule, wake, thread_init
+private mark_threads, newmutex, mutex_id, takeover, release, getthread, queue_of
+private deliver_to_receiver, admit_sender, finish, share, resume_self
+
+#---------------------------------------------------------------------------
+# The scheduler.
+#---------------------------------------------------------------------------
+
+procedure .now_ms() : word
+    local ts:Timespec
+    clock_gettime(1, ts)                  # CLOCK_MONOTONIC
+    return ts.sec * 1000 + ts.nsec / 1000000
+end
+
+procedure .mark_threads()
+    local i:word
+    mark_ptr(allthreads)
+    mark_ptr(curthread)
+    mark_ptr(runhead)
+    mark_desc(shared)
+    every i := 0 to nmtx - 1 do mark_ptr(mtxs[i].owner)
+end
+
+# the threads machinery, the first time it is needed: &main becomes the
+# main thread
+procedure .thread_init()
+    local l:*List
+    if \curthread then return
+    rt_add_marker(mark_threads)
+    curthread := k_main
+    k_main.tstate := T_Run
+    l := list_new(0, &null)
+    mkptr(k_main.inbox, D_List, l)
+    l := list_new(0, &null)
+    mkptr(k_main.outbox, D_List, l)
+    k_main.inlimit := k_main.outlimit := QLIMIT
+    allthreads := k_main
+end
+
+procedure .enqueue(t:*CoExpr)
+    t.tnext := &null
+    if \runtail then runtail.tnext := t else runhead := t
+    runtail := t
+end
+
+procedure .dequeue() : *CoExpr
+    local t:*CoExpr
+    t := runhead
+    if \t then {
+        runhead := t.tnext
+        if /runhead then runtail := &null
+        t.tnext := &null
+    }
+    return t
+end
+
+# drop t from the list of live threads
+procedure .unlink(t:*CoExpr)
+    local p:*CoExpr
+    if allthreads = t then { allthreads := t.tall; return }
+    p := allthreads
+    while \p do {
+        if p.tall = t then { p.tall := t.tall; return }
+        p := p.tall
+    }
+end
+
+# the running thread pauses in f, to continue at resume point k
+procedure .switch_out(f:*Frame, k:word)
+    local C:*CoExpr
+    C := curthread
+    f.rp := k
+    k_current.cur := f
+    C.tcur := k_current
+    C.tsubj := k_subject
+    C.tpos := k_pos
+    C.tlevel := k_level
+end
+
+# the frame of the next thread to run: the first runnable one, after
+# waiting for a deadline if every thread is blocked
+# wake the threads whose deadline has passed (their wait times out); the
+# earliest deadline still to come, or 0
+procedure .wake_expired(now:word) : word
+    local t:*CoExpr, first:word
+    first := 0
+    t := allthreads
+    while \t do {
+        if t.tstate = T_Block & t.wakeat > 0 then {
+            if t.wakeat <= now then {
+                if t.wkind = W_Delay then wake(t, S_Ret, nulldesc)
+                else wake(t, S_Fail, &null)
+            } else if first = 0 | t.wakeat < first then first := t.wakeat
+        }
+        t := t.tall
+    }
+    return first
+end
+
+procedure .schedule() : *Frame
+    local t:*CoExpr, now:word, first:word, ts:Timespec
+    repeat {
+        now := now_ms()
+        first := wake_expired(now)
+        if \(t := dequeue()) then {
+            curthread := t
+            if t.tcur.prog ~= rt_curprog then rt_setprog(t.tcur.prog)
+            k_current := t.tcur
+            k_subject := t.tsubj
+            k_pos := t.tpos
+            k_level := t.tlevel
+            return k_current.cur
+        }
+        if first = 0 then rt_fatal("deadlock: every thread is blocked")
+        ts.sec := (first - now) / 1000
+        ts.nsec := (first - now) % 1000 * 1000000
+        nanosleep(ts, &null)
+    }
+end
+
+# t's wait is over: its pending operation has status sig and result v
+procedure .wake(t:*CoExpr, sig:word, v:*Desc)
+    if \v & \t.wdest then t.wdest[0] := v
+    t.tcur.cur.sig := sig
+    t.tstate := T_Run
+    t.wkind := 0
+    t.wakeat := 0
+    t.wq := nulldesc
+    t.wval := nulldesc
+    enqueue(t)
+end
+
+# the running thread blocks in f (to continue at k); the wait is already
+# described in its fields
+procedure .rt_block(f:*Frame, k:word) : *Frame
+    if rt_ncallproc > 0 then rt_fatal("a thread cannot wait inside a nested call")
+    curthread.tstate := T_Block
+    switch_out(f, k)
+    return schedule()
+end
+
+# a safe point (compiled code): collect if due, and let another thread
+# run if the time slice is over; &null to continue in f
+procedure .rt_safepoint(f:*Frame, k:int32) : *Frame
+    rt_gc_pending := 0
+    if rt_gc_needed() ~= 0 then rt_gc_collect(f)
+    else if rt_sigpending ~= 0 then rt_dispatch_signals()
+    if rt_preempt ~= 0 then {
+        rt_preempt := 0
+        wake_expired(now_ms())
+        if \runhead & rt_ncallproc = 0 then {
+            switch_out(f, k)
+            enqueue(curthread)
+            return schedule()
+        }
+    }
+    return &null
+end
+
+#---------------------------------------------------------------------------
+# Threads.
+#---------------------------------------------------------------------------
+
+# spawn(ce): ce runs as a thread
+function .spawn
+    local c:*CoExpr, d:Desc, l:*List
+    d := arg(nargs, argv, 0)
+    if isqual(d) ~= 0 | dtype(d) ~= T_Coexpr then rt_error(118, d)
+    c := d.v
+    if c.tstate ~= 0 | c = k_main then rt_error(118, d)
+    thread_init()
+    c.isthread := 1
+    c.tstate := T_Run
+    c.tcur := c
+    c.tsubj := k_subject
+    c.tpos := k_pos
+    c.tlevel := k_level
+    l := list_new(0, &null)
+    mkptr(c.inbox, D_List, l)
+    l := list_new(0, &null)
+    mkptr(c.outbox, D_List, l)
+    c.inlimit := c.outlimit := QLIMIT
+    c.tall := allthreads
+    allthreads := c
+    enqueue(c)
+    nthreads +:= 1
+    if nthreads = 1 then rt_timeslice(1)
+    res[0] := d
+    return S_Ret
+end
+
+# the thread's expression produced v (\produced) or failed: v goes in its
+# outbox and the thread ends (rt_coret, rt_cofail)
+procedure .rt_thread_end(f:*Frame, v:*Desc, produced:int32) : *Frame
+    local C:*CoExpr, t:*CoExpr, l:*List
+    C := k_current
+    if produced ~= 0 then {
+        C.size +:= 1
+        l := C.outbox.v
+        list_put(l, v)
+        deliver_to_receiver(l)
+    }
+    finish(C)
+    f.rp := -1
+    return schedule()
+end
+
+# t is done: wake the threads waiting for it
+procedure .finish(C:*CoExpr)
+    local t:*CoExpr, d:Desc, l:*List
+    C.tstate := T_Done
+    unlink(C)
+    nthreads -:= 1
+    if nthreads = 0 then rt_timeslice(0)
+    mkptr(d, D_Coexpr, C)
+    t := allthreads
+    while \t do {
+        if t.tstate = T_Block then {
+            if t.wkind = W_Join & t.wval.v = C then {
+                C.joined := 1
+                wake(t, S_Ret, d)
+            }
+            # a blocking receive from a finished thread fails once its outbox
+            # is empty; a blocking send to one stops waiting
+            else if t.wkind = W_Recv & t.wq.v = C.outbox.v & (l := C.outbox.v).size = 0 then
+                wake(t, S_Fail, &null)
+            else if t.wkind = W_Send & t.wq.v = C.inbox.v then {
+                mkint(d, (l := C.inbox.v).size)
+                wake(t, S_Ret, d)
+                mkptr(d, D_Coexpr, C)
+            }
+        }
+        t := t.tall
+    }
+end
+
+procedure .getthread(d:*Desc) : *CoExpr
+    local c:*CoExpr
+    if isqual(d) ~= 0 | dtype(d) ~= T_Coexpr then fail
+    c := d.v
+    if c.tstate = 0 & c ~= k_main then fail
+    thread_init()
+    return c
+end
+
+# wait(t): until thread t finishes; wait(cv): on a condition variable;
+# otherwise POSIX wait(pid, options)
+function .wait
+    local d:Desc, t:*CoExpr, id:word, cv:*Cv, m:*Mtx
+    d := arg(nargs, argv, 0)
+    if \(t := getthread(d)) then {
+        if t = k_main | t = curthread then return S_Fail
+        if t.tstate = T_Done then {
+            if t.joined ~= 0 then return S_Fail
+            t.joined := 1
+            res[0] := d
+            return S_Ret
+        }
+        curthread.wkind := W_Join
+        curthread.wval := d
+        curthread.wdest := res
+        return S_Block
+    }
+    if d.dw = D_Integer & d.v < 0 then {
+        # a condition variable: release its mutex and sleep until signalled
+        id := -d.v
+        if id > ncv then rt_error(181, d)
+        cv := cvs[id - 1]
+        m := mtxs[cv.mtx - 1]
+        if m.owner ~= curthread then rt_error(186, d)
+        curthread.wkind := W_Cond
+        curthread.wid := cv.mtx
+        curthread.wcount := m.count
+        curthread.wval := d
+        curthread.wdest := res
+        curthread.tnext := &null
+        if \cv.tail then cv.tail.tnext := curthread else cv.head := curthread
+        cv.tail := curthread
+        m.count := 0
+        release(m)
+        return S_Block
+    }
+    return rt_posix_wait(res, nargs, argv, site)
+end
+
+#---------------------------------------------------------------------------
+# Mutexes and condition variables.
+#---------------------------------------------------------------------------
+
+procedure .newmutex() : word
+    if nmtx >= capmtx then {
+        capmtx := 2 * capmtx + 16
+        mtxs := realloc(mtxs, capmtx * sizeof(Mtx))
+    }
+    mtxs[nmtx].owner := &null
+    mtxs[nmtx].count := 0
+    mtxs[nmtx].head := mtxs[nmtx].tail := &null
+    nmtx +:= 1
+    return nmtx
+end
+
+# the mutex of x: a mutex id, a condition variable's mutex, or a shared
+# structure's; 0 if x has none
+procedure .mutex_id(x:*Desc) : word
+    local e:*Telem, id:word
+    if x.dw = D_Integer then {
+        id := x.v
+        if id > 0 & id <= nmtx then return id
+        if id < 0 & -id <= ncv then return cvs[-id - 1].mtx
+        return 0
+    }
+    if shared.dw ~= D_Table then return 0
+    e := table_lookup(shared.v, x, hashdesc(x))
+    if \e then return e.val.v
+    return 0
+end
+
+# mutex(): a new mutex; mutex(S, m): S is shared, protected by m's mutex
+# (a mutex, or another shared structure) or a new one
+function .mutex
+    local id:word
+    thread_init()
+    if nargs = 0 | argv[0].dw = D_Null then {
+        mkint(res, newmutex())
+        return S_Ret
+    }
+    res[0] := argv[0]
+    id := 0
+    if nargs > 1 & argv[1].dw ~= D_Null then {
+        id := mutex_id(argv[1])
+        if id = 0 then {
+            # a structure that is not shared yet: it gets the new mutex too
+            id := newmutex()
+            share(argv[1], id)
+        }
+    } else if mutex_id(argv[0]) ~= 0 then return S_Ret       # already shared
+    if id = 0 then id := newmutex()
+    share(argv[0], id)
+    return S_Ret
+end
+
+# structure x is protected by mutex id
+procedure .share(x:*Desc, id:word)
+    local v:Desc
+    if shared.dw ~= D_Table then mkptr(shared, D_Table, table_new(T_Table, &null))
+    mkint(v, id)
+    table_insert(shared.v, x, v)
+end
+
+# condvar([m]): a new condition variable, with m's mutex or a new one
+function .condvar
+    local id:word
+    thread_init()
+    id := 0
+    if nargs > 0 & argv[0].dw ~= D_Null then {
+        id := mutex_id(argv[0])
+        if id = 0 then rt_error(180, argv[0])
+    }
+    if id = 0 then id := newmutex()
+    if ncv >= capcv then {
+        capcv := 2 * capcv + 16
+        cvs := realloc(cvs, capcv * sizeof(Cv))
+    }
+    cvs[ncv].mtx := id
+    cvs[ncv].head := cvs[ncv].tail := &null
+    ncv +:= 1
+    mkint(res, -ncv)
+    return S_Ret
+end
+
+# t takes mutex m (which is free) with recursion count n
+procedure .takeover(m:*Mtx, t:*CoExpr, n:word)
+    m.owner := t
+    m.count := n
+end
+
+# m is free (count 0): the first waiting thread gets it
+procedure .release(m:*Mtx)
+    local t:*CoExpr
+    m.owner := &null
+    if \(t := m.head) then {
+        m.head := t.tnext
+        if /m.head then m.tail := &null
+        takeover(m, t, t.wcount)
+        wake(t, S_Ret, t.wval)
+    }
+end
+
+function .lock
+    local id:word, m:*Mtx
+    thread_init()
+    id := mutex_id(arg(nargs, argv, 0))
+    if id = 0 then rt_error(180, arg(nargs, argv, 0))
+    m := mtxs[id - 1]
+    res[0] := argv[0]
+    if /m.owner then { takeover(m, curthread, 1); return S_Ret }
+    if m.owner = curthread then { m.count +:= 1; return S_Ret }
+    curthread.wkind := W_Lock
+    curthread.wid := id
+    curthread.wcount := 1
+    curthread.wval := argv[0]
+    curthread.wdest := res
+    curthread.tnext := &null
+    if \m.tail then m.tail.tnext := curthread else m.head := curthread
+    m.tail := curthread
+    return S_Block
+end
+
+function .trylock
+    local id:word, m:*Mtx
+    thread_init()
+    id := mutex_id(arg(nargs, argv, 0))
+    if id = 0 then rt_error(180, arg(nargs, argv, 0))
+    m := mtxs[id - 1]
+    if /m.owner then takeover(m, curthread, 1)
+    else if m.owner = curthread then m.count +:= 1
+    else return S_Fail
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .unlock
+    local id:word, m:*Mtx
+    thread_init()
+    id := mutex_id(arg(nargs, argv, 0))
+    if id = 0 then rt_error(180, arg(nargs, argv, 0))
+    m := mtxs[id - 1]
+    if m.owner ~= curthread then rt_error(186, argv[0])
+    m.count -:= 1
+    if m.count = 0 then release(m)
+    res[0] := argv[0]
+    return S_Ret
+end
+
+# signal(cv, n): wake n threads waiting on cv (0: all); each then
+# reacquires the mutex
+function .signal
+    local d:Desc, id:word, n:word, cv:*Cv, t:*CoExpr, m:*Mtx
+    d := arg(nargs, argv, 0)
+    if d.dw ~= D_Integer | d.v >= 0 | -d.v > ncv then rt_error(181, d)
+    cv := cvs[-d.v - 1]
+    n := 1
+    if nargs > 1 & argv[1].dw ~= D_Null then n := get_int(argv[1])
+    m := mtxs[cv.mtx - 1]
+    while \(t := cv.head) & (n = 0 | n > 0) do {
+        cv.head := t.tnext
+        if /cv.head then cv.tail := &null
+        if /m.owner then {
+            takeover(m, t, t.wcount)
+            wake(t, S_Ret, t.wval)
+        } else {
+            t.wkind := W_Lock
+            t.tnext := &null
+            if \m.tail then m.tail.tnext := t else m.head := t
+            m.tail := t
+        }
+        if n > 0 then {
+            n -:= 1
+            if n = 0 then break
+        }
+    }
+    mkint(res, 1)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Messages.  A thread's inbox and outbox are lists; a list operand is a
+# private channel.
+#---------------------------------------------------------------------------
+
+# the queue for target t: a thread's inbox (in = 1) or outbox, or a list.
+# With t null it is the running thread's other queue: x @> puts x in my
+# outbox, <@ takes from my inbox.  *lim gets its limit.
+procedure .queue_of(t:*Desc, in:word, q:*Desc, lim:*word)
+    local c:*CoExpr, d:Desc
+    thread_init()
+    deref(t, d)
+    if d.dw = D_Null then {
+        c := curthread
+        in := 1 - in
+    } else if isqual(d) = 0 & dtype(d) = T_List then {
+        q[0] := d
+        lim[0] := 16r7fffffffffffffff
+        return
+    } else if /(c := getthread(d)) then rt_error(118, d)
+    if in ~= 0 then { q[0] := c.inbox; lim[0] := c.inlimit }
+    else { q[0] := c.outbox; lim[0] := c.outlimit }
+end
+
+# a value was added to l: give it to a thread waiting to receive from l
+procedure .deliver_to_receiver(l:*List)
+    local t:*CoExpr, v:Desc
+    t := allthreads
+    while \t & l.size > 0 do {
+        if t.tstate = T_Block & t.wkind = W_Recv & t.wq.v = l then {
+            list_get(l, v)
+            wake(t, S_Ret, v)
+        }
+        t := t.tall
+    }
+end
+
+# room was made on l: let a thread waiting to send to l add its value
+procedure .admit_sender(l:*List, lim:word)
+    local t:*CoExpr, v:Desc
+    t := allthreads
+    while \t & l.size < lim do {
+        if t.tstate = T_Block & t.wkind = W_Send & t.wq.v = l then {
+            list_put(l, t.wval)
+            mkint(v, l.size)
+            wake(t, S_Ret, v)
+            deliver_to_receiver(l)
+        }
+        t := t.tall
+    }
+end
+
+# x @> T: x into T's inbox (T null: my outbox); fails if full
+procedure .op_snd(res:*Desc, x:*Desc, t:*Desc) : int32
+    local q:Desc, lim:word, l:*List, v:Desc
+    queue_of(t, 1, q, addr(lim))
+    l := q.v
+    if l.size >= lim then return S_Fail
+    deref(x, v)
+    list_put(l, v)
+    mkint(res, l.size)
+    deliver_to_receiver(l)
+    return S_Ret
+end
+
+# <@ T: a value from T's outbox (T null: my inbox); fails if empty
+procedure .op_rcv(res:*Desc, x:*Desc, t:*Desc) : int32
+    local q:Desc, lim:word, l:*List
+    queue_of(t, 0, q, addr(lim))
+    l := q.v
+    if list_get(l, res) = 0 then return S_Fail
+    admit_sender(l, lim)
+    return S_Ret
+end
+
+# the frame to continue with: f itself, at k, with status sig
+procedure .resume_self(f:*Frame, k:int32, sig:word) : *Frame
+    f.rp := k
+    f.sig := sig
+    return f
+end
+
+# x @>> T: as @>, but waits while the queue is full
+procedure .rt_sndbk(f:*Frame, res:*Desc, x:*Desc, t:*Desc, k:int32) : *Frame
+    local q:Desc, lim:word, l:*List, v:Desc, c:*CoExpr, d:Desc
+    queue_of(t, 1, q, addr(lim))
+    l := q.v
+    deref(x, v)
+    if l.size < lim then {
+        list_put(l, v)
+        mkint(res, l.size)
+        deliver_to_receiver(l)
+        return resume_self(f, k, S_Ret)
+    }
+    deref(t, d)
+    if \(c := getthread(d)) & c.tstate = T_Done then {
+        mkint(res, l.size)
+        return resume_self(f, k, S_Ret)
+    }
+    curthread.wkind := W_Send
+    curthread.wq := q
+    curthread.wval := v
+    curthread.wdest := res
+    return rt_block(f, k)
+end
+
+# n <<@ T: as <@, but waits while the queue is empty: up to n
+# milliseconds (null or negative: no limit; 0: no wait)
+procedure .rt_rcvbk(f:*Frame, res:*Desc, n:*Desc, t:*Desc, k:int32) : *Frame
+    local q:Desc, lim:word, l:*List, ms:word, c:*CoExpr, d:Desc, nv:Desc
+    queue_of(t, 0, q, addr(lim))
+    l := q.v
+    if list_get(l, res) ~= 0 then {
+        admit_sender(l, lim)
+        return resume_self(f, k, S_Ret)
+    }
+    deref(n, nv)
+    ms := -1
+    if nv.dw ~= D_Null then ms := get_int(nv)
+    deref(t, d)
+    if ms = 0 | (\(c := getthread(d)) & c.tstate = T_Done) then return resume_self(f, k, S_Fail)
+    curthread.wkind := W_Recv
+    curthread.wq := q
+    curthread.wdest := res
+    if ms > 0 then curthread.wakeat := now_ms() + ms
+    return rt_block(f, k)
+end
+
+# Attrib(T, code, [value], ...): get or set a queue attribute; setting
+# produces the first value set
+function .Attrib
+    local c:*CoExpr, i:word, code:word, v:word, l:*List, first:word, set:word
+    c := getthread(arg(nargs, argv, 0))
+    if /c then rt_error(118, arg(nargs, argv, 0))
+    if nargs < 2 then rt_error(101, arg(nargs, argv, 1))
+    if nargs = 2 then {
+        code := get_int(argv[1])
+        if code = INBOX_SIZE then mkint(res, (l := c.inbox.v).size)
+        else if code = OUTBOX_SIZE then mkint(res, (l := c.outbox.v).size)
+        else if code = INBOX_LIMIT then mkint(res, c.inlimit)
+        else if code = OUTBOX_LIMIT then mkint(res, c.outlimit)
+        else rt_error(101, argv[1])
+        return S_Ret
+    }
+    set := 0
+    i := 1
+    while i + 1 < nargs do {
+        code := get_int(argv[i])
+        v := get_int(argv[i + 1])
+        if code = INBOX_LIMIT then {
+            c.inlimit := v
+            admit_sender(c.inbox.v, v)          # a raised limit lets senders in
+        } else if code = OUTBOX_LIMIT then {
+            c.outlimit := v
+            admit_sender(c.outbox.v, v)
+        } else rt_error(101, argv[i])
+        if set = 0 then { first := v; set := 1 }
+        i +:= 2
+    }
+    mkint(res, first)
+    return S_Ret
+end
+
+# delay(ms) in a program with threads: the others run meanwhile
+procedure .rt_thread_delay(ms:word, res:*Desc) : int32
+    if nthreads = 0 | rt_ncallproc > 0 then return -1          # no other thread: sleep
+    curthread.wkind := W_Delay
+    curthread.wakeat := now_ms() + ms
+    curthread.wdest := res
+    return S_Block
+end

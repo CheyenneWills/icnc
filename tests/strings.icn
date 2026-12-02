@@ -1,0 +1,28 @@
+procedure main()
+   s := "hello"
+   write(s || " " || "world", " ", *s, " ", s[1], " ", s[-1], " ", s[2:4], " ", s[2+:3], " ", s[-2:0])
+   s[1] := "J"; write(s)
+   s[2:4] := "ELL"; write(s)
+   s[-1:0] := "y!"; write(s)
+   write(repl("ab", 3), " ", reverse("abc"), " [", left("ab", 5), "] [", right("ab", 5), "] [", center("ab", 6), "]")
+   write(left("abcdef", 3), " ", right("abcdef", 3), " ", center("abcdef", 2), " ", left("x", 4, "-="), " ", right("x", 4, "-="))
+   write("[", trim("abc   "), "] ", map("Hello", &ucase, &lcase), " ", map("abc", "abc", "xyz"))
+   every writes(find("a", "banana"), " "); write()
+   every writes(upto('aeiou', "education"), " "); write()
+   write(many(&letters, "abc123"), " ", match("ab", "abc"), " ", any('a', "abc"))
+   write(image("tab\there"), " ", image('cba'), " ", image(&digits), " ", image(""))
+   write("abc" == "abc", " ", "abc" << "abd", " ", "b" >> "a", " ", "x" ~== "y")
+   write(type(s), " ", type(1), " ", type(1.0), " ", type('a'), " ", type(&null), " ", type([]), " ", type(table()))
+   write(string(123), " ", char(65), " ", ord("A"), " ", *'hello')
+   c := 'abc' ++ 'cde'; write(image(c))
+   c := 'abc' ** 'cde'; write(image(c))
+   c := 'abc' -- 'cde'; write(image(c))
+   write(*~'a')
+   every writes(bal('+', '(', ')', "(a+b)+c+d"), " "); write()
+   t := "a,b,,c"
+   every write(image(!t))
+   w := "xyz"
+   every !w := "Q"
+   write(w)
+   write(image("\x00\x7f\e\d\b\f\n\r\v\\\"'"))
+end

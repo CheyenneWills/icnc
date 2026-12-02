@@ -1,0 +1,259 @@
+# Keeping icnc current with Icon and Unicon
+
+These instructions are for whoever updates icnc when Icon or Unicon
+changes, a person or an AI agent.  They say where icnc depends on the two
+languages, how to find out what a new release changed, and where in the
+code each kind of change is handled.  Read `README.md` first for what icnc
+is and how it is built.
+
+Arizona Icon 9.5 is feature-frozen: its maintenance has stopped changing the
+language, so most work will follow Unicon.  Both are handled the same way.
+
+## 1. Ground rules
+
+1. **Licensing.**  icnc is 0BSD, and its runtime is linked into every
+   compiled program.  Never copy code or text from Unicon (GPL) or from any
+   other GPL source, not even error messages or tables.  Icon 9.5's sources
+   are public domain and may be ported.  Implement Unicon behavior from its
+   documentation (the book "Programming with Unicon", the technical
+   reports, the reference appendix) and from what the reference Unicon
+   observably does, used as a black box.  Facts such as function names,
+   parameter counts, feature names and constant values may be used.  Link
+   only libraries whose licenses allow linking into programs under any
+   license (and prefer loading optional ones with `dlopen` when first used,
+   as libX11, libssl and libodbc are).
+2. **Use the reference you mean.**  Verify against an Icon or Unicon built
+   from the sources you are tracking, configured with `ICON_HOME` and
+   `UNICON_HOME` (section 2), not whatever happens to be installed.  Build
+   in a copy, so that the source repositories stay clean.
+3. **Never edit generated files**: `runtime/builtins.def`,
+   `runtime/builtins.inc`, `runtime/dialect.inc`, `runtime/version`,
+   `runtime/version.h` and `compiler/version.icn` are rebuilt by the
+   Makefiles.  Change their sources instead.  The version comes from git;
+   to release one, tag the commit (`git tag -a v0.02`).
+4. **Keep the bootstrap exact.**  `make` must still report that stages 1
+   and 2 are identical and that the native compiler reproduces every typed
+   runtime module.  It is the best check that the compiler is sound.
+5. **Mark dialect differences.**  Every place where Icon 9.5 and Unicon
+   behave differently tests `icn_compat` (runtime) or `opt_unicon`
+   (compiler) and carries a `[dialect]` comment saying what differs.  Keep
+   that true for anything you add: `grep -n '\[dialect\]' compiler/*.icn
+   runtime/*` should find every such place.
+
+6. **Keep the style.**  C is formatted with clang-format, using the
+   project's `.clang-format` (`clang-format -i runtime/*.[ch]`): 4-space
+   indent, braces attached to control statements, a function's brace on
+   its own line.  Icon and typed Icon use the same 4-space indent and brace
+   style: `{` ends the line that opens the block, `}` lines up with that
+   line, and `} else {` shares a line.  Typed Icon lives in `.ticn` files;
+   ordinary Icon (the compiler, the probe, tests) in `.icn`.
+
+## 2. Set up the references
+
+```
+git clone <icon-repo> refbuild/icon        # or a copy of a local checkout
+cd refbuild/icon && make X-Configure name=linux && make
+git clone <unicon-repo> refbuild/unicon
+cd refbuild/unicon && ./configure && make -j
+```
+
+Then in icnc's directory, copy `config.mk.example` to `config.mk` and set:
+
+```
+ICON_HOME = /path/to/refbuild/icon
+UNICON_HOME = /path/to/refbuild/unicon
+```
+
+(`refbuild/` is ignored by git.)  An installed Icon or Unicon works too
+(`UNICON_HOME = /usr`), but it has no test suites: set `ICON_TESTS` and
+`UNICON_TESTS` to the `tests/general` of a source checkout.
+
+To be certain nothing reaches other installed copies, put a directory of
+stubs named `icont`, `iconx`, `icon`, `unicon` and `iconc` that print an
+error and exit 127 at the front of `PATH`; the configured tools are put
+ahead of it, so a stray use of an installed tool fails visibly.
+
+## 3. The routine for a new release
+
+1. Build the new Icon or Unicon (section 2) and point `config.mk` at it.
+2. Rebuild icnc from scratch and read the probe's report:
+   ```
+   rm -rf bin runtime/dialect.inc && make
+   ```
+   The runtime build runs `runtime/probe/probe.icn` under the configured
+   Unicon.  It prints the Unicon version, the settings it adopted (section
+   4.3) and any of icnc's built-in functions that this Unicon no longer has.
+3. Run everything:
+   ```
+   make verify
+   ```
+   Each runner names the tools it compared with on its first line.  Then
+   run the GC stress variant, which finds missing roots in new code:
+   ```
+   ICNC_GCTHRESHOLD=20000 tests/run.sh coexpr.icn fixes.icn threads.icn scan.icn
+   ```
+4. For each failure, find the cause (section 5) and fix it at the place
+   section 4 gives.  Rerun the single test while working:
+   `tests/suite.sh NAME`, `tests/arizona.sh NAME`, `tests/run.sh NAME.icn`;
+   `KEEP=1` keeps the outputs for `diff`.
+5. When everything passes except the known differences (section 6),
+   update the results in `README.md` (section "Tests and verifying
+   compatibility"), add a paragraph to `HISTORY.md`, and commit.
+
+## 4. Where each kind of change goes
+
+### 4.1 The front end and ucode
+
+icnc reads the ucode that `icont -c` (or `unicon -c` for `-U`) writes:
+Unicon's single `name.u`, or Icon 9.5's `name.u1` and `name.u2`, which
+`join_ucode` in `compiler/icnc.icn` combines into Unicon's form.
+
+* A **new or changed ucode instruction**: `parse_ucode` reads the file;
+  `do_op` dispatches instructions; operators are listed in the `OPS` table
+  near the top (name, operand count, may it fail, is it a generator).  An
+  instruction icnc does not know stops the compilation with its name, so
+  this kind of change is found at once.
+* A **new kind of declaration record** (the part before the procedures):
+  `parse_ucode`.  Unknown records there are ignored without a message (so
+  that harmless ones such as `uid` and `impl` pass), so compare a new
+  release's `.u` headers with the cases `parse_ucode` handles.
+* New **syntax** usually needs nothing: the translator lowers it to
+  existing instructions.  Look at its ucode (`icont -c` and read the `.u`)
+  to see what it became.
+
+### 4.2 Built-in functions
+
+* The list of built-ins is generated from the sources: every `function
+  .name` in `runtime/*.ticn` and every `FUNC(name)` in `runtime/*.c` becomes
+  an entry of `builtins.def`.  To add one, write it in typed Icon in the
+  module it belongs to (see `compiler/sysgen.icn` for the language), or in
+  C if it is an interface to the operating system or a C library.
+* **Parameter counts** (what `args()` and string invocation see):
+  `runtime/arity.h` holds them, with `ICON_ARITY` entries where Icon 9.5
+  differs.  Under `-unicon`, the counts the probe reads from the configured
+  Unicon override them, so a changed count in Unicon is picked up by
+  rebuilding.
+* A built-in whose **behavior changed**: change it, and if Icon 9.5 keeps
+  the old behavior, make it a `[dialect]` branch on `icn_compat`.
+* A function the probe reports as **no longer built in**: keep it unless
+  Icon 9.5 lacks it too and it conflicts with something.
+
+### 4.3 Behaviors that are settings (the probe)
+
+Some differences between Unicon versions are a value, not new code.  Those
+are measured at build time by `runtime/probe/probe.icn`, which writes
+`runtime/dialect.inc`; with no Unicon configured, `runtime/probe/
+dialect.default` is used.  The settings now are:
+
+| Setting | Used in | Meaning |
+|---|---|---|
+| `dl_sort_numeric` | `anycmp`, `rt_value.ticn` | `sort` orders integers and reals together by value (Unicon 13.3) or every integer before every real |
+| `dl_real_digits` | `rtos`, `rt_value.ticn` | significant digits of a real's image |
+| `unicon_arities` | `rt_init_arity`, `rt_builtin.ticn` | parameter counts of the built-ins |
+
+To turn a newly found difference into a setting: add a measurement to
+`probe.icn` that prints a `data` declaration, add its default to
+`dialect.default` (the behavior of the newest Unicon you know), declare it
+`external` where it is used, and test it in the `[dialect]` branch.  Prefer
+this to hard-coding whenever a difference is a number, a choice between
+two known behaviors, or a table.
+
+### 4.4 Keywords
+
+* The compiler maps keyword names to ids in `KEYWORDS` (values) and
+  `VAR_KEYWORDS` (assignable keywords, which are trapped variables) near
+  the top of `compiler/icnc.icn`; generator keywords are in
+  `GEN_KEYWORDS`.
+* Their values come from `rt_keyword` in `runtime/rt_keyword.ticn`;
+  assignable keywords are kinds of `Tvkywd` handled in `deref` and
+  `assign` in `runtime/rt_value.ticn` (and named in `kwname`,
+  `runtime/rt_main.ticn`).
+
+### 4.5 Features and predefined symbols
+
+`&features` (lists in `runtime/rt_keyword.ticn`) and the predefined
+preprocessor symbols (`copy_source` in `compiler/icnc.icn`) describe what
+icnc provides, one symbol per feature, using the names that Icon's
+`src/h/features.h` and Unicon's `src/h/feature.h` pair.  When a release
+adds a feature, add its symbol to the list `copy_source` clears; when icnc
+gains a feature, add it to both lists.  Arizona Icon's `prepro` test checks
+that the two agree.
+
+### 4.6 Error messages
+
+The table is `errtab` in `runtime/rt_main.ticn`: Icon 9.5's messages
+verbatim, and icnc's own wording for Unicon's error numbers.  Do not copy
+Unicon's wording; where a Unicon test compares `&errortext`, note it and
+decide with the maintainer (one exception exists: error 120 under
+`-unicon`).
+
+### 4.7 Libraries
+
+`link` is resolved by `translate_sources` and `library_layout` in
+`compiler/icnc.icn`: a library's source is preferred and compiled with
+icnc's own predefined symbols; its precompiled ucode is used only when no
+source is found (or when it is Unicon syntax and the program is not
+translated by `unicon`).  If a release moves its library directories or
+adds include directories, extend `library_layout`.
+
+The translator is given its include path as a single directory
+(`include_dir`): the files of the source's directory, `$LPATH` and the
+library include directories are linked into one directory in search
+order, because some translators (Unicon 13.2's `icont`) read `LPATH` as
+one directory rather than a list.  `real_source` maps the linked names
+back to the real files, so that error messages and the bootstrap's
+stage comparison see the same names.
+
+### 4.8 Unicon's larger facilities
+
+Each lives in its own file: `rt_posix.c` (POSIX, sockets),
+`rt_reflect.ticn` (classes), `rt_pattern.ticn` (patterns), `rt_thread.ticn`
+(threads and messages), `rt_load.ticn` (`load` and monitoring), `rt_msg.c`
+(messaging files), `rt_odbc.c` (SQL), `rt_dbm.c` (DBM), `rt_window.c`
+(graphics, shared with Icon).  Each has a test runner in `tests/` that
+compares with the reference.  Read the module's header comment before
+changing it: each says what it implements and how it differs.
+
+## 5. Finding the cause of a failure
+
+| Symptom | Likely cause | Look at |
+|---|---|---|
+| icnc stops on an unknown instruction or record | ucode changed | 4.1 |
+| `cannot find linked file` | library layout changed | 4.7 |
+| a function is "undefined" or called with the wrong arguments | new or changed built-in | 4.2 |
+| output differs in order, format or digits | a behavior that may be a setting | 4.3 |
+| a keyword fails or has the wrong value | keywords | 4.4 |
+| `prepro` or a test printing `&features` fails | features | 4.5 |
+| `&errortext` differs | error messages | 4.6 |
+| a crash or wrong value only under `ICNC_GCTHRESHOLD` | a value not visible to the collector in new runtime code | the GC rules at the top of `runtime/rt_gc.ticn` |
+| `SKIP name (icont)` in `tests/suite.sh` | the test is in Unicon syntax; the runner translates the suite with `icont` | not a failure |
+
+To see a behavior, write a few lines that show it, run them under the
+reference (`$UNICON_HOME/bin/unicon -s x.icn && ./x`) and under icnc
+(`bin/icnc -U -unicon x.icn && ./x`), and compare.  Decide from the
+documentation what is intended; when the reference and the documentation
+disagree, follow the documentation, and say so in a comment.
+
+## 6. Known, accepted differences
+
+Do not try to fix these without the maintainer agreeing:
+
+* `ilib` (both suites): prints a set with `simage`, whose order is Icon's
+  internal hash order; icnc's tables hash differently, and the language
+  leaves the order unspecified.
+* `deeprec` (Unicon suite): expects the C stack to overflow, which a
+  stackless implementation cannot do.
+* Graphics: no gamma correction, GIF images only, no mutable colors, no 3D;
+  the name `Font()` reports can differ in the point-size field.
+* Threads are green threads; DBM files use LMDB; monitoring reports
+  procedure events and exits only; no audio, OpenCL or `&pick`; integers
+  stored in a real `array()` stay integers.
+
+## 7. Before committing
+
+* `make` reports both bootstrap checks;
+* `make verify` passes except the known differences;
+* the GC stress run passes;
+* `README.md` results and `HISTORY.md` are updated;
+* the commit message says which Icon or Unicon version it was checked
+  against.

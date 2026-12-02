@@ -1,0 +1,8 @@
+# a global named like a built-in
+global any
+procedure main()
+   any := proc("many")
+   "aaab" ? write(any('a'))
+   any := proc("any")
+   "aaab" ? write(any('a'))
+end

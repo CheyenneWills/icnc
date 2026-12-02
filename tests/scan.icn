@@ -1,0 +1,26 @@
+procedure words(s)
+   s ? while tab(upto(&letters)) do { w := tab(many(&letters)); suspend w }
+end
+procedure main()
+   "abc def" ? { write(tab(4)); write(&pos); move(1); write(tab(0)) }
+   "hello world" ? { if ="hello" then write("matched hello"); write(&pos) }
+   every write(words("the quick, brown fox"))
+   s := "x=1, y=22, z=333"
+   s ? while tab(upto(&letters)) do {
+      v := tab(many(&letters)); ="="; n := tab(many(&digits))
+      write(v, " -> ", n)
+   }
+   "outer" ? { "inner" ? write(&subject); write(&subject) }
+   write(&subject)
+   "abcde" ? { &pos := 3; write(tab(0)); &pos := -2; write(move(1)) }
+   "aaab" ? { every tab(1 to 4) do if ="b" then write("found b at ", &pos - 1) }
+   x := "abc" ? (tab(2) & tab(0))
+   write(x)
+   "test" ? write((tab(5) | "no") || "/" || &pos)
+   "a(b(c)d)e" ? write(tab(bal('e')))
+   line := "  indented"
+   line ? { tab(many(' ')); write(tab(0)) }
+   "12ab" ? write(=("12" | "1") || "|" || tab(0))
+   "aXbXc" ? while write(tab(find("X"))) do move(1)
+   write(&pos)
+end

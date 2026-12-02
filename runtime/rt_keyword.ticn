@@ -1,0 +1,844 @@
+#
+# rt_keyword.ticn -- keyword values, the operators as procedures for string
+# invocation ("+"(1, 2), proc("<", 2)), and the generator keywords, in
+# typed Icon (see compiler/sysgen.icn).
+#
+
+$include "rt_types.ticn"
+
+$define D_Tvkywd 16rF000000000000016
+$define P_Builtin 1
+$define PF_Raw 1
+
+record .Timeval(sec:word, usec:word)
+
+external gettimeofday(*Timeval, *byte) : int32
+external time(*word) : word
+external localtime(*word) : *byte
+external strftime(*byte, uword, *byte, *byte) : uword
+external k_input : Desc
+external rt_version_text : *byte        # &version: icnc's version (rt_func.c)
+external k_output : Desc
+external k_errout : Desc
+external k_progname : Desc
+external k_main : *CoExpr
+external k_current : *CoExpr
+external k_level : word
+external k_errno : word
+external k_cset : Cset
+external k_ascii : Cset
+external k_letters : Cset
+external k_ucase : Cset
+external k_lcase : Cset
+external k_digits : Cset
+external rt_curframe : *Frame
+external rt_errnum : int32
+external rt_haserrval : int32
+external rt_errval : Desc
+external rt_gc_count : word
+external rt_alloc_str : uword
+external rt_alloc_blk : uword
+external icn_compat : int32
+external rt_errmsg(int32) : *byte
+external rt_event_keyword(*byte, *Desc) : int32
+external rt_window_keyword(int32, *Desc) : int32
+external rt_strdup(*byte, word) : Desc
+external mkint(*Desc, word)
+external mkreal(*Desc, double)
+external mkptr(*Desc, uword, *byte)
+external gen_suspend(*Desc, *Gen) : int32
+external op_plus(*Desc, *Desc, *Desc) : int32
+external op_minus(*Desc, *Desc, *Desc) : int32
+external op_mult(*Desc, *Desc, *Desc) : int32
+external op_div(*Desc, *Desc, *Desc) : int32
+external op_mod(*Desc, *Desc, *Desc) : int32
+external op_power(*Desc, *Desc, *Desc) : int32
+external op_numeq(*Desc, *Desc, *Desc) : int32
+external op_numne(*Desc, *Desc, *Desc) : int32
+external op_numlt(*Desc, *Desc, *Desc) : int32
+external op_numle(*Desc, *Desc, *Desc) : int32
+external op_numgt(*Desc, *Desc, *Desc) : int32
+external op_numge(*Desc, *Desc, *Desc) : int32
+external op_lexeq(*Desc, *Desc, *Desc) : int32
+external op_lexne(*Desc, *Desc, *Desc) : int32
+external op_lexlt(*Desc, *Desc, *Desc) : int32
+external op_lexle(*Desc, *Desc, *Desc) : int32
+external op_lexgt(*Desc, *Desc, *Desc) : int32
+external op_lexge(*Desc, *Desc, *Desc) : int32
+external op_eqv(*Desc, *Desc, *Desc) : int32
+external op_neqv(*Desc, *Desc, *Desc) : int32
+external op_cat(*Desc, *Desc, *Desc) : int32
+external op_lconcat(*Desc, *Desc, *Desc) : int32
+external op_unions(*Desc, *Desc, *Desc) : int32
+external op_inter(*Desc, *Desc, *Desc) : int32
+external op_diff(*Desc, *Desc, *Desc) : int32
+external op_subsc(*Desc, *Desc, *Desc) : int32
+external op_asgn(*Desc, *Desc, *Desc) : int32
+external op_swap(*Desc, *Desc, *Desc) : int32
+external op_rasgn(*Desc, *Desc, *Desc, *Desc) : int32
+external op_rswap(*Desc, *Desc, *Desc, *Desc) : int32
+external op_sect(*Desc, *Desc, *Desc, *Desc) : int32
+external op_toby(*Desc, *Desc, *Desc, *Desc, *Desc) : int32
+external op_neg(*Desc, *Desc) : int32
+external op_number(*Desc, *Desc) : int32
+external op_compl(*Desc, *Desc) : int32
+external op_size(*Desc, *Desc) : int32
+external op_nonnull(*Desc, *Desc) : int32
+external op_null(*Desc, *Desc) : int32
+external op_value(*Desc, *Desc) : int32
+external op_random(*Desc, *Desc) : int32
+external op_refresh(*Desc, *Desc) : int32
+external op_bang(*Desc, *Desc, *Desc) : int32
+external op_tabmat(*Desc, *Desc, *Desc) : int32
+
+private opa, cstr, kwgen_resume, w_op_plus, w_op_minus, w_op_mult, w_op_div, w_op_mod, w_op_power, w_op_numeq, w_op_numne, w_op_numlt, w_op_numle, w_op_numgt, w_op_numge, w_op_lexeq, w_op_lexne, w_op_lexlt, w_op_lexle, w_op_lexgt, w_op_lexge, w_op_eqv, w_op_neqv, w_op_cat, w_op_lconcat, w_op_unions, w_op_inter, w_op_diff, w_op_subsc, w_op_asgn, w_op_swap, w_op_rasgn, w_op_rswap, w_op_sect, w_op_toby, w_op_neg, w_op_number, w_op_compl, w_op_size, w_op_nonnull, w_op_null, w_op_value, w_op_random, w_op_refresh, w_op_bang, w_op_tabmat
+inline opa
+
+#---------------------------------------------------------------------------
+# The keyword variables.
+#---------------------------------------------------------------------------
+
+const tv_subject:Tvkywd
+    T_Tvkywd, 0
+end
+const tv_pos:Tvkywd
+    T_Tvkywd, 1
+end
+const tv_random:Tvkywd
+    T_Tvkywd, 2
+end
+const tv_trace:Tvkywd
+    T_Tvkywd, 3
+end
+const tv_error:Tvkywd
+    T_Tvkywd, 4
+end
+const tv_dump:Tvkywd
+    T_Tvkywd, 5
+end
+const tv_progname:Tvkywd
+    T_Tvkywd, 6
+end
+const tv_eventsource:Tvkywd
+    T_Tvkywd, 7
+end
+const tv_eventcode:Tvkywd
+    T_Tvkywd, 8
+end
+const tv_eventvalue:Tvkywd
+    T_Tvkywd, 9
+end
+const rt_kv_eventsource:Desc
+    D_Tvkywd, tv_eventsource
+end
+const rt_kv_eventcode:Desc
+    D_Tvkywd, tv_eventcode
+end
+const rt_kv_eventvalue:Desc
+    D_Tvkywd, tv_eventvalue
+end
+const tv_window:Tvkywd
+    T_Tvkywd, 10
+end
+const rt_kv_window:Desc
+    D_Tvkywd, tv_window
+end
+const tv_x:Tvkywd
+    T_Tvkywd, 11
+end
+const rt_kv_x:Desc
+    D_Tvkywd, tv_x
+end
+const tv_y:Tvkywd
+    T_Tvkywd, 12
+end
+const rt_kv_y:Desc
+    D_Tvkywd, tv_y
+end
+const tv_row:Tvkywd
+    T_Tvkywd, 13
+end
+const rt_kv_row:Desc
+    D_Tvkywd, tv_row
+end
+const tv_col:Tvkywd
+    T_Tvkywd, 14
+end
+const rt_kv_col:Desc
+    D_Tvkywd, tv_col
+end
+const rt_kv_subject:Desc
+    D_Tvkywd, tv_subject
+end
+const rt_kv_pos:Desc
+    D_Tvkywd, tv_pos
+end
+const rt_kv_random:Desc
+    D_Tvkywd, tv_random
+end
+const rt_kv_trace:Desc
+    D_Tvkywd, tv_trace
+end
+const rt_kv_error:Desc
+    D_Tvkywd, tv_error
+end
+const rt_kv_dump:Desc
+    D_Tvkywd, tv_dump
+end
+const rt_kv_progname:Desc
+    D_Tvkywd, tv_progname
+end
+
+#---------------------------------------------------------------------------
+# Keyword values.  The ids are assigned by the compiler: see KEYWORDS in
+# icnc.icn.
+#---------------------------------------------------------------------------
+
+global start_tv:Timeval
+
+procedure .rt_start_clock()
+    gettimeofday(start_tv, &null)
+end
+
+procedure .cstr(res:*Desc, s:*byte) : int32
+    res[0] := rt_strdup(s, strlen(s))
+    return S_Ret
+end
+
+# the current time formatted by strftime
+procedure .timestr(res:*Desc, fmt:*byte) : int32
+    local t:word, buf:[64]byte
+    time(addr(t))
+    strftime(buf, 64, fmt, localtime(addr(t)))
+    return cstr(res, buf)
+end
+
+const evcodes:[10]word
+    -7, -8, -9, -1, -2, -3, -4, -5, -6, -10
+end
+
+procedure .rt_keyword(id:int32, res:*Desc) : int32
+    local tv:Timeval, c:*CoExpr, f:*Frame
+    if id = 0 then { res[0] := nulldesc; return S_Ret }                         # &null
+    if id = 1 then return S_Fail                                                # &fail
+    if id = 2 then { mkptr(res, D_Cset, k_cset); return S_Ret }                 # &cset
+    if id = 3 then { mkptr(res, D_Cset, k_ascii); return S_Ret }                # &ascii
+    if id = 4 then { mkptr(res, D_Cset, k_letters); return S_Ret }              # &letters
+    if id = 5 then { mkptr(res, D_Cset, k_ucase); return S_Ret }                # &ucase
+    if id = 6 then { mkptr(res, D_Cset, k_lcase); return S_Ret }                # &lcase
+    if id = 7 then { mkptr(res, D_Cset, k_digits); return S_Ret }               # &digits
+    if id = 8 then { res[0] := k_input; return S_Ret }                          # &input
+    if id = 9 then { res[0] := k_output; return S_Ret }                         # &output
+    if id = 10 then { res[0] := k_errout; return S_Ret }                        # &errout
+    if id = 11 then { mkreal(res, 2.718281828459045); return S_Ret }            # &e
+    if id = 12 then { mkreal(res, 3.141592653589793); return S_Ret }            # &pi
+    if id = 13 then { mkreal(res, 1.618033988749895); return S_Ret }            # &phi
+    if id = 14 then {                                                           # &time
+        gettimeofday(tv, &null)
+        mkint(res, (tv.sec - start_tv.sec) * 1000 + (tv.usec - start_tv.usec) / 1000)
+        return S_Ret
+    }
+    if id = 15 then return timestr(res, "%H:%M:%S")                             # &clock
+    if id = 16 then return timestr(res, "%Y/%m/%d")                             # &date
+    if id = 17 then return cstr(res, rt_version_text)   # &version
+    if id = 18 then { mkptr(res, D_Coexpr, k_main); return S_Ret }              # &main
+    if id = 19 then { mkptr(res, D_Coexpr, k_current); return S_Ret }           # &current
+    if id = 20 then {                                                           # &source
+        c := k_current.activator
+        if /c then c := k_main
+        mkptr(res, D_Coexpr, c)
+        return S_Ret
+    }
+    if id = 21 then {                                                           # &line
+        if \rt_curframe then mkint(res, rt_curframe.line) else mkint(res, 0)
+        return S_Ret
+    }
+    if id = 22 then {                                                           # &file
+        f := rt_curframe
+        if \f & \f.proc & \f.proc.file then return cstr(res, f.proc.file)
+        return cstr(res, "")
+    }
+    if id = 23 then return timestr(res, "%A, %B %e, %Y  %l:%M %p")              # &dateline
+    if id = 24 then { mkint(res, k_level); return S_Ret }                       # &level
+    if id = 25 then return cstr(res, "UNIX")                                    # &features (one value)
+    if id = 26 then return cstr(res, "localhost")                               # &host
+    if id = 27 then { res[0] := k_progname; return S_Ret }                      # &progname
+    if id = 28 then {                                                           # &errornumber
+        if rt_errnum = 0 then return S_Fail
+        mkint(res, rt_errnum)
+        return S_Ret
+    }
+    if id = 29 then {                                                           # &errortext
+        if rt_errnum = 0 then return S_Fail
+        return cstr(res, rt_errmsg(rt_errnum))
+    }
+    if id = 30 then {                                                           # &errorvalue
+        if rt_errnum = 0 | rt_haserrval = 0 then return S_Fail
+        res[0] := rt_errval
+        return S_Ret
+    }
+    if id = 31 then { mkint(res, rt_gc_count); return S_Ret }                   # &collections
+    if id = (32 | 33 | 34) then { mkint(res, 0); return S_Ret }                 # storage info
+    if id = 37 then { res[0] := nulldesc; return S_Fail }                       # (unused)
+    if id >= 47 & id <= 50 then return rt_window_keyword(id, res)               # &interval &control ...
+    if id = 38 then { mkint(res, k_errno); return S_Ret }                       # &errno
+    if id = 39 then { mkint(res, time(&null)); return S_Ret }                   # &now
+    if id = 40 then return rt_event_keyword("eventsource", res)
+    if id = 41 then return rt_event_keyword("eventcode", res)
+    if id = 42 then return rt_event_keyword("eventvalue", res)
+    if id <= -1 & id >= -10 then {                                              # &ldrag ... &resize
+        mkint(res, evcodes[-id - 1])
+        return S_Ret
+    }
+    rt_fatal("unknown keyword")
+end
+
+#---------------------------------------------------------------------------
+# The generator keywords: &features, &collections, &regions, &storage,
+# &allocated.
+#---------------------------------------------------------------------------
+
+# &features: what icnc provides, in the order Icon 9.5.25 and Unicon list them
+const icon_features:[]*byte
+    "UNIX", "ASCII", "co-expressions", "dynamic loading", "environment variables",
+    "external values", "keyboard functions", "large integers", "pipes", "system function",
+    "graphics", "X Windows", &null
+end
+const unicon_features:[]*byte
+    "UNIX", "POSIX", "DBM", "ASCII", "co-expressions", "concurrent threads", "dynamic loading",
+    "environment variables", "event monitoring", "external functions", "keyboard functions",
+    "large integers", "multiple programs", "pattern type", "pipes", "system function",
+    "messaging", "graphics", "X Windows", "SQL via ODBC", &null
+end
+const kwcounts:[5]word
+    0, 4, 3, 3, 4
+end
+
+procedure .kwgen_resume(res:*Desc, g:*Gen) : int32
+    local id:word, i:word, s:*byte
+    id := g.w[0]
+    i := g.w[1]
+    g.w[1] +:= 1
+    if id = 0 then {
+        # [dialect] &features
+        if icn_compat ~= 0 then s := unicon_features[i] else s := icon_features[i]
+        if /s then return S_Fail
+        cstr(res, s)
+        return S_Susp
+    }
+    if i >= kwcounts[id] then return S_Fail
+    if id = 1 then {                                          # &collections
+        if i = 0 then mkint(res, rt_gc_count) else mkint(res, 0)
+    } else if id = 4 then {                                     # &allocated: total, static, string, block
+        if i = 0 then mkint(res, rt_alloc_str + rt_alloc_blk)
+        else if i = 2 then mkint(res, rt_alloc_str)
+        else if i = 3 then mkint(res, rt_alloc_blk)
+        else mkint(res, 0)
+    } else if id = 2 & i > 0 then mkint(res, 500000)            # &regions: fixed sizes
+    else mkint(res, 0)
+    return S_Susp
+end
+
+procedure .rt_kwgen(id:int32, res:*Desc, site:*Desc) : int32
+    local g:*Gen, s:int32
+    g := gen_new(kwgen_resume)
+    g.w[0] := id
+    g.w[1] := 0
+    s := kwgen_resume(res, g)
+    if s = S_Susp then return gen_suspend(site, g)
+    return s
+end
+
+#---------------------------------------------------------------------------
+# String invocation of operators: "+"(1, 2), "!"(x), proc("<", 2), ...
+#---------------------------------------------------------------------------
+
+procedure .opa(i:word, nargs:int32, argv:*Desc, dn:*Desc) : *Desc
+    if i < nargs then return addr(argv[i])
+    return dn
+end
+
+procedure .w_op_plus(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_plus(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_minus(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_minus(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_mult(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_mult(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_div(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_div(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_mod(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_mod(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_power(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_power(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numeq(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numeq(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numne(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numne(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numlt(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numlt(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numle(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numle(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numgt(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numgt(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_numge(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_numge(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexeq(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexeq(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexne(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexne(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexlt(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexlt(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexle(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexle(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexgt(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexgt(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lexge(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lexge(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_eqv(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_eqv(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_neqv(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_neqv(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_cat(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_cat(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_lconcat(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_lconcat(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_unions(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_unions(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_inter(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_inter(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_diff(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_diff(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_subsc(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_subsc(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_asgn(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_asgn(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_swap(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_swap(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_rasgn(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_rasgn(res, site, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_rswap(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_rswap(res, site, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn))
+end
+
+procedure .w_op_sect(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_sect(res, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn), opa(2, nargs, argv, dn))
+end
+
+procedure .w_op_toby(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_toby(res, site, opa(0, nargs, argv, dn), opa(1, nargs, argv, dn), opa(2, nargs, argv, dn))
+end
+
+procedure .w_op_neg(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_neg(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_number(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_number(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_compl(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_compl(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_size(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_size(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_nonnull(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_nonnull(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_null(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_null(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_value(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_value(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_random(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_random(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_refresh(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_refresh(res, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_bang(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_bang(res, site, opa(0, nargs, argv, dn))
+end
+
+procedure .w_op_tabmat(res:*Desc, nargs:int32, argv:*Desc, site:*Desc) : int32
+    local dn:Desc
+    dn := nulldesc
+    return op_tabmat(res, site, opa(0, nargs, argv, dn))
+end
+
+data p_op_plus:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_plus, &null, "+"
+end
+
+data p_op_minus:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_minus, &null, "-"
+end
+
+data p_op_mult:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_mult, &null, "*"
+end
+
+data p_op_div:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_div, &null, "/"
+end
+
+data p_op_mod:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_mod, &null, "%"
+end
+
+data p_op_power:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_power, &null, "^"
+end
+
+data p_op_numeq:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numeq, &null, "="
+end
+
+data p_op_numne:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numne, &null, "~="
+end
+
+data p_op_numlt:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numlt, &null, "<"
+end
+
+data p_op_numle:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numle, &null, "<="
+end
+
+data p_op_numgt:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numgt, &null, ">"
+end
+
+data p_op_numge:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_numge, &null, ">="
+end
+
+data p_op_lexeq:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexeq, &null, "=="
+end
+
+data p_op_lexne:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexne, &null, "~=="
+end
+
+data p_op_lexlt:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexlt, &null, "<<"
+end
+
+data p_op_lexle:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexle, &null, "<<="
+end
+
+data p_op_lexgt:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexgt, &null, ">>"
+end
+
+data p_op_lexge:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lexge, &null, ">>="
+end
+
+data p_op_eqv:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_eqv, &null, "==="
+end
+
+data p_op_neqv:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_neqv, &null, "~==="
+end
+
+data p_op_cat:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_cat, &null, "||"
+end
+
+data p_op_lconcat:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_lconcat, &null, "|||"
+end
+
+data p_op_unions:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_unions, &null, "++"
+end
+
+data p_op_inter:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_inter, &null, "**"
+end
+
+data p_op_diff:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, 0, &null, w_op_diff, &null, "--"
+end
+
+data p_op_subsc:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, PF_Raw, &null, w_op_subsc, &null, "[]"
+end
+
+data p_op_asgn:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, PF_Raw, &null, w_op_asgn, &null, ":="
+end
+
+data p_op_swap:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, PF_Raw, &null, w_op_swap, &null, ":=:"
+end
+
+data p_op_rasgn:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, PF_Raw, &null, w_op_rasgn, &null, "<-"
+end
+
+data p_op_rswap:Proc
+    T_Proc, P_Builtin, 2, 0, 0, 0, PF_Raw, &null, w_op_rswap, &null, "<->"
+end
+
+data p_op_sect:Proc
+    T_Proc, P_Builtin, 3, 0, 0, 0, PF_Raw, &null, w_op_sect, &null, "[:]"
+end
+
+data p_op_toby:Proc
+    T_Proc, P_Builtin, 3, 0, 0, 0, 0, &null, w_op_toby, &null, "..."
+end
+
+data p_op_neg:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_neg, &null, "-"
+end
+
+data p_op_number:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_number, &null, "+"
+end
+
+data p_op_compl:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_compl, &null, "~"
+end
+
+data p_op_size:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_size, &null, "*"
+end
+
+data p_op_nonnull:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, PF_Raw, &null, w_op_nonnull, &null, "\\"
+end
+
+data p_op_null:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, PF_Raw, &null, w_op_null, &null, "/"
+end
+
+data p_op_value:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, PF_Raw, &null, w_op_value, &null, "."
+end
+
+data p_op_random:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, PF_Raw, &null, w_op_random, &null, "?"
+end
+
+data p_op_refresh:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_refresh, &null, "^"
+end
+
+data p_op_bang:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, PF_Raw, &null, w_op_bang, &null, "!"
+end
+
+data p_op_tabmat:Proc
+    T_Proc, P_Builtin, 1, 0, 0, 0, 0, &null, w_op_tabmat, &null, "="
+end
+
+const optab:[]*Proc
+    p_op_plus
+    p_op_minus
+    p_op_mult
+    p_op_div
+    p_op_mod
+    p_op_power
+    p_op_numeq
+    p_op_numne
+    p_op_numlt
+    p_op_numle
+    p_op_numgt
+    p_op_numge
+    p_op_lexeq
+    p_op_lexne
+    p_op_lexlt
+    p_op_lexle
+    p_op_lexgt
+    p_op_lexge
+    p_op_eqv
+    p_op_neqv
+    p_op_cat
+    p_op_lconcat
+    p_op_unions
+    p_op_inter
+    p_op_diff
+    p_op_subsc
+    p_op_asgn
+    p_op_swap
+    p_op_rasgn
+    p_op_rswap
+    p_op_sect
+    p_op_toby
+    p_op_neg
+    p_op_number
+    p_op_compl
+    p_op_size
+    p_op_nonnull
+    p_op_null
+    p_op_value
+    p_op_random
+    p_op_refresh
+    p_op_bang
+    p_op_tabmat
+end
+
+procedure .rt_opproc(s:*Desc, nargs:int32) : *Proc
+    local i:word, p:*Proc
+    every i := 0 to 42 do {
+        p := optab[i]
+        if p.nparam = nargs & p.name.dw = s.dw & memcmp(p.name.v, s.v, s.dw) = 0 then return p
+    }
+    return &null
+end

@@ -1,0 +1,49 @@
+status 200 OK len 18
+got: line one
+got: line two
+headers 3
+missing 404
+head 200 body:none
+posted:a=1&b=2
+agent:Unicon Messaging/10.0
+x:yes
+https verify fails
+https 200 line one
+line one
+line two
+
+smtp close file(mailto:someone@example.com)
+messages 2
+From: b
+Subject: two
+
+body 2
+
+--From: a
+Subject: one
+
+body 1
+.dotted
+
+--From: b
+Subject: two
+
+body 2
+
+after delete 1 pop:From: b
+MAIL FROM:<me@here>
+RCPT TO:<someone@example.com>
+From: me@here
+To: someone@example.com
+Subject: test
+
+hello
+..leading dot
+USER joe
+PASS secret
+STAT
+RETR 2
+RETR 1
+DELE 1
+DELE 2
+QUIT

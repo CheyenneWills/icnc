@@ -1,0 +1,102 @@
+#
+# rt_table.ticn -- the runtime's hash tables and sets, in typed Icon.
+#
+# A proof of concept for writing the runtime in Icon.  "record .Name(...)"
+# declares a machine-level layout (fields with hardware types), and
+# "procedure .name(...)" a typed procedure: its parameters and locals
+# are machine values, every operation is a machine operation, and it can
+# neither allocate implicitly nor generate.  Failure works as in Icon
+# (a comparison that fails makes the enclosing if/while fail); a typed
+# procedure itself always returns.  p.f on a pointer to a record is the
+# field (for a record-typed field: its address), p[i] indexes from 0,
+# \p and /p test a pointer against null, and &null is the null pointer.
+# icnc -sys compiles this file to an LLVM module linked into librt.
+#
+# The C declarations these replace are in rt.h (table_new, table_lookup,
+# table_insert, table_delete).
+#
+
+$include "rt_types.ticn"
+
+procedure .table_new(type:int32, def:*Desc) : *Table
+    local t:*Table
+    t := rt_alloc_block(sizeof(Table))
+    t.title := type
+    if type = T_Set then t.id := serial_set +:= 1
+    else t.id := serial_table +:= 1
+    t.size := 0
+    t.nbuckets := 16
+    t.buckets := rt_alloc_ptrs(16 * WordSize)
+    if \def then t.def := def else t.def := nulldesc
+    return t
+end
+
+procedure .table_lookup(t:*Table, key:*Desc, h:uword) : *Telem
+    local e:*Telem
+    e := t.buckets[iand(h, t.nbuckets - 1)]
+    while \e do {
+        if e.hash = h & equiv(e.key, key) ~= 0 then return e
+        e := e.chain
+    }
+    return &null
+end
+
+procedure .table_grow(t:*Table)
+    local n:word, nb:**Telem, i:word, e:*Telem, nxt:*Telem, j:uword
+    n := t.nbuckets * 2
+    nb := rt_alloc_ptrs(n * WordSize)
+    i := 0
+    while i < t.nbuckets do {
+        e := t.buckets[i]
+        while \e do {
+            nxt := e.chain
+            j := iand(e.hash, n - 1)
+            e.chain := nb[j]
+            nb[j] := e
+            e := nxt
+        }
+        i +:= 1
+    }
+    t.buckets := nb
+    t.nbuckets := n
+end
+
+procedure .table_insert(t:*Table, key:*Desc, val:*Desc) : *Telem
+    local h:uword, e:*Telem, j:uword
+    h := hashdesc(key)
+    e := table_lookup(t, key, h)
+    if \e then {
+        e.val := val
+        return e
+    }
+    if t.size >= t.nbuckets then table_grow(t)
+    e := rt_alloc_block(sizeof(Telem))
+    e.title := T_Telem
+    e.hash := h
+    e.key := key
+    e.val := val
+    j := iand(h, t.nbuckets - 1)
+    e.chain := t.buckets[j]
+    t.buckets[j] := e
+    t.size +:= 1
+    return e
+end
+
+procedure .table_delete(t:*Table, key:*Desc) : int32
+    local h:uword, j:uword, e:*Telem, prev:*Telem
+    h := hashdesc(key)
+    j := iand(h, t.nbuckets - 1)
+    e := t.buckets[j]
+    prev := &null
+    while \e do {
+        if e.hash = h & equiv(e.key, key) ~= 0 then {
+            e.title := ior(T_Telem, 16r100)          # deleted: generators skip it
+            if /prev then t.buckets[j] := e.chain else prev.chain := e.chain
+            t.size -:= 1
+            return 1
+        }
+        prev := e
+        e := e.chain
+    }
+    return 0
+end

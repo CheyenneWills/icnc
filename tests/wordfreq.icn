@@ -1,0 +1,8 @@
+procedure main()
+   count := table(0)
+   while line := read() do
+      line ? while tab(upto(&letters)) do
+         count[map(tab(many(&letters)))] +:= 1
+   L := sort(count, 3)
+   every i := 1 to *L by 2 do write(left(L[i], 10), right(L[i+1], 4))
+end

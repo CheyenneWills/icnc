@@ -1,0 +1,61 @@
+# -U
+# Unicon SNOBOL-style patterns
+invocable all
+
+procedure g(x)
+   return x
+end
+
+procedure h()
+end
+
+procedure show(p)
+   write(image(p), "  ", type(p))
+end
+
+procedure main()
+   local p, s, x, y, z
+   show("abc" || Len(2))
+   show(Any('ab') || Span('cd'))
+   show("a" .| "b" .| "c")
+   show(Arb())
+   show(Arbno("ab"))
+   show(Arbno("a" .| "b"))
+   show(Bal())
+   show(Fence())
+   show(Len(3) -> x)
+   show(Len(3) => y)
+   show(Pos(1) || Tab(4) || Rtab(1) || Rpos(0) || Rem())
+   show(Break('x') || Breakx('y') || NotAny('z') || Nspan('w'))
+   show(Succeed() || Fail() || Abort())
+   show(`x`)
+   show(Len(1) || .> y || Len(1))
+   show(Pos(1) || Tab(0))
+   show(Len(1) -> y || "a")
+
+   every write("abcabc" ?? "b")
+   every write("abcabc" ?? Len(2))
+   s := "hello world"
+   every write(s ?? (Span(&letters) -> x)) do write("  x=", x)
+   write(image("abc" ?? Pos(1)), image("abc" ?? Tab(2)), image("abc" ?? Rtab(1)))
+   write(image("xxab" ?? "ab" || Rpos(0)) | "fail")
+   write(image("ababc" ?? Pos(1) || Arbno("ab") || "c") | "fail")
+   every write(image("aXbXc" ?? Breakx('X') || "X") \ 3)
+   every write(image("aaXbb" ?? Span('ab')) \ 3)
+   every write(image("aXb" ?? NotAny('X')) \ 3)
+   every write("  ", "((a)b)c" ?? Bal())
+   if "abc" ?? (Len(1) => y || "z") then write("matched") else write("no match, y=", image(y))
+   if "abc" ?? (Len(1) -> z || "z") then write("matched") else write("no match, z=", image(z))
+   write(image("abc" ?? Fence(Len(1)) || "c"))
+   write(image("aab" ?? Arb() || "b"))
+   write(image("abc" ?? "b" || Fence() || "x" .| "bc") | "fence aborts")
+   x := "q"
+   write(image("abc" ?? Len(2) -> x), " ", x)
+   write(image("abcd" ?? Len(1) => x || "c"), " ", x)
+   write(image("abc" ?? 'b'))
+   p := "b"
+   write(image("abc" ?? `p`))
+   write(image("abc" ?? `g("b")`))
+   write(image("abc" ?? "a" || `h()` || "b") | "h fails")
+   write(image("abc" ?? Len(1) || .> y || Len(1)), " y=", y)
+end

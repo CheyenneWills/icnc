@@ -1,0 +1,1518 @@
+############################################################################
+#
+#  sysgen.icn -- typed ("system") Icon for writing the runtime in Icon.
+#
+#  icnc -sys compiles a file of typed declarations and procedures to an
+#  LLVM module with C-callable functions.  The extension, removed by a
+#  source pre-pass before icont sees the file:
+#
+#     record .Name(field:type, ...)        a machine layout
+#     procedure .name(param:type, ...) : type
+#     local name:type, ...                 (in a typed procedure)
+#     external name(type, ...) : type      a C function
+#     external name : type                 a C global variable
+#     signature .Name(type, ...) : type    a function pointer type
+#     global name:type, ...                a module variable (zeroed)
+#     data name:type                       an initialized module variable:
+#        item, item, ...                   the lines up to "end" list the
+#     end                                  values of its scalars in order
+#                                          (missing ones are zero); const
+#                                          instead of data makes it
+#                                          read-only.  An item is an
+#                                          integer, real, "string" (a C
+#                                          string, or a whole Desc), &null,
+#                                          the name of a procedure, global
+#                                          or external (its address), a
+#                                          $define'd name, or a sum a + b.
+#                                          A type [ ]T takes its length
+#                                          from the items; a string fills
+#                                          a byte array (as a C string).
+#     inline name, ...                     procedures always inlined
+#     private name, ...                    procedures local to the module
+#     function .name                       a built-in function: the body
+#                                          sees res, nargs, argv, site and
+#                                          returns S_Ret, S_Fail or S_Susp
+#
+#  Types: word, uword (64-bit), int32, byte, double, *T (pointer to T),
+#  and record names.  The procedure bodies are ordinary Icon, compiled
+#  with machine semantics:
+#
+#     - integers are 64-bit and wrap; comparisons are unsigned when either
+#       operand is uword; int32 and byte values widen on load and narrow
+#       on store
+#     - p.f, for p a pointer to a record, is the field; a field of record
+#       type yields its address (a pointer)
+#     - p[i] is element i of the array p points to, counting from 0
+#     - assigning a pointer to a record-typed field or variable copies the
+#       record (a memcpy of its size)
+#     - &null is the null pointer; \p and /p test against it
+#     - intrinsics, each a machine instruction or two:
+#          iand, ior, ixor, icom, ishift      bit operations
+#          checked_add/sub/mul(a, b)          fail on signed overflow
+#          unsigned_add/sub/mul/div/rem(a, b) unsigned arithmetic
+#          unsigned_lt/le/gt/ge(a, b)         unsigned comparisons (fail or
+#                                             produce b, like Icon's)
+#          shift_left, shift_right (logical), shift_right_arith (a, n)
+#          sizeof(R)   the size of record R in bytes
+#          addr(v)     the address of a variable or field
+#          real_bits(r), bits_real(w)         reinterpret a double / word
+#          popcount(w)                        the number of 1 bits
+#          stack_alloc(n)                     n bytes of native stack
+#          sjlj_longjmp(buf)                  back to compiled code's setjmp
+#          atomic_or(p, v), atomic_xchg(p, v) atomic update of the word at p
+#          float_round(r)                     r rounded to single precision
+#          tail_transfer(nf)                  in a step function: run frame nf
+#                                             (a tail call of its code)
+#     - a comparison that fails makes its enclosing expression fail, as
+#       in Icon, so if/while/until/repeat/break/next/not all work
+#     - a typed procedure always returns (fail and falling off the end
+#       return 0 or null); generators, co-expressions, string and
+#       structure operations are rejected at compile time, so typed code
+#       never allocates except through calls it makes explicitly
+#
+############################################################################
+
+global SYS_DATA, SYS_DEFS, sys_data, SYS_PRIVATE, SYS_FUNCS, SYS_INTRINSICS, SYS_REC, SYS_PROC, SYS_EXT, SYS_SIG, SYS_GLOB, SYS_INLINE, sys_cur
+global sl, stmp, sblk, sterm, svars, sstack, svstack, slabs, sdecls, sretty, spname
+global sjoin, sdone, sallocas, sallocpos, sline, sresume
+
+record sysrec(fields, size, align)          # fields: list of [name, type, offset]
+record sysproc(params, ret, locals)          # params: list of [name, type]; locals: table
+record sysitem(kind, v)                      # an initializer: int, real, str, name, null
+record sysent(kind, v, t)                    # lv, rv, null, fn, rec
+# a compile-time control stack entry: kind "mark" (an expression frame;
+# label "0" for mark0), "gen" (a resumable generator: resuming branches to
+# block) or "dyn" (one of several generators, chosen at run time by the
+# state variable that block switches on)
+record sysmark(kind, label, depth, block)
+record syspath(ph, stack, depth, val, vstack)    # a path into a label
+
+procedure sys_init()
+    SYS_INTRINSICS := set(["iand", "ior", "ixor", "icom", "ishift", "sizeof", "addr",
+       "checked_add", "checked_sub", "checked_mul", "unsigned_add", "unsigned_sub",
+       "unsigned_mul", "unsigned_div", "unsigned_rem", "unsigned_lt", "unsigned_le",
+       "unsigned_gt", "unsigned_ge", "shift_left", "shift_right", "shift_right_arith",
+       "real_bits", "bits_real", "popcount", "stack_alloc", "sjlj_longjmp", "atomic_or", "atomic_xchg", "float_round", "tail_transfer"])
+    SYS_REC := table()
+    SYS_PROC := table()
+    SYS_EXT := table()
+    SYS_SIG := table()
+    SYS_GLOB := table()
+    SYS_INLINE := set()
+    SYS_FUNCS := []
+    SYS_PRIVATE := set()
+    SYS_DATA := table()
+    SYS_DEFS := table()
+end
+
+#---------------------------------------------------------------------------
+# The pre-pass: record the declarations and remove the extension syntax.
+#---------------------------------------------------------------------------
+
+procedure sys_type(s)
+    local r, n
+    s := trimws(s)
+    r := ""
+    s ? {
+        # an array length may be a $define'd name
+        while r ||:= tab(many('*')) |
+                         (="[", n := tab(many(&letters ++ &digits ++ '_')), ="]",
+                          "[" || (integer(n) | integer(\SYS_DEFS[n]) | fatal("bad array length " || n)) || "]")
+        r ||:= tab(many(&letters ++ &digits ++ '_'))
+        pos(0) | fatal("bad type " || image(s))
+    }
+    return r
+end
+
+# "name:type, ..." -> list of [name, type]
+procedure sys_decls(s)
+    local L, d, n, t
+    L := []
+    every d := !split(s, ',') do {
+        d := trimws(d)
+        if *d = 0 then next
+        d ? {
+            n := trimws(tab(upto(':'))) | fatal("missing type in " || image(d))
+            move(1)
+            t := sys_type(tab(0))
+        }
+        put(L, [n, t])
+    }
+    return L
+end
+
+# copy a typed source through the pre-pass, expanding $include (icont's
+# preprocessor would see the included declarations only after the pre-pass)
+procedure sys_copy(f, o, dir, name)
+    local line, inc, g, n
+    n := 0
+    while line := read(f) do {
+        n +:= 1
+        if line ? (tab(many(' \t')) | &null, ="$include", tab(many(' \t')), ="\"",
+                   inc := tab(upto('"'))) then {
+            g := open(dir || "/" || inc) | fatal("cannot read " || dir || "/" || inc)
+            write(o, "$line 1 \"", inc, "\"")
+            sys_copy(g, o, dir, inc)
+            close(g)
+            write(o, "$line ", n + 1, " \"", name, "\"")
+        } else write(o, sys_prepass(line))
+    }
+end
+
+procedure sys_prepass(line0)
+    local nm, inner, rest, L, f, r, args, ret, t, line
+    # declarations: without a trailing comment (they contain no strings)
+    line := if not find("\"", line0) then trimws(line0[1:upto('#', line0) | 0]) else line0
+    if \sys_data then {
+        # an initialized variable's items, up to "end"
+        if line ? (tab(many(' \t')) | &null, ="end", tab(many(' \t')) | &null, pos(0)) then
+            sys_data := &null
+        else sys_items(line0, sys_data[2])
+        return ""
+    }
+    if line ? (="$define", tab(many(' \t')), nm := tab(many(&letters ++ &digits ++ '_')),
+               tab(many(' \t')), rest := tab(0)) then
+        SYS_DEFS[nm] := trimws(rest[1:upto('#', rest) | 0])     # for initializers
+    if /sys_cur & line ? (tab(many(' \t')) | &null, r := (="data" | ="const"), tab(many(' \t')),
+                           nm := tab(many(&letters ++ &digits ++ '_')), tab(many(' \t')) | &null,
+                           =":", t := tab(0)) then {
+        sys_data := SYS_DATA[nm] := [trimws(t), [], if r == "const" then 1 else &null]
+        return ""
+    }
+    if line ? (tab(many(' \t')) | &null, ="record", tab(many(' \t')), =".",
+               nm := tab(many(&letters ++ &digits ++ '_')), ="(",
+               inner := tab(upto(')')), =")") then {
+        SYS_REC[nm] := sysrec(sys_decls(inner))
+        return ""
+    }
+    if line ? (tab(many(' \t')) | &null, r := (="external" | ="signature"), tab(many(' \t')),
+               =(if r == "signature" then "." else ""),
+               nm := tab(many(&letters ++ &digits ++ '_')), rest := tab(0)) then {
+        rest := trimws(rest)
+        if rest[1] == "(" then {
+            rest ? {
+                move(1)
+                args := []
+                inner := tab(upto(')'))     # (an every would undo the tab)
+                every t := !split(inner, ',') do
+                    if trimws(t) == "..." then put(args, "...")
+                    else if *trimws(t) > 0 then put(args, sys_type(t))
+                move(1)
+                ret := if tab(many(' \t')) | &null & =":" then sys_type(tab(0)) else "void"
+            }
+            if r == "signature" then SYS_SIG[nm] := [args, ret]     # a function pointer type
+            else SYS_EXT[nm] := ["fn", args, ret]
+        } else {
+            rest ? (=":", t := sys_type(tab(0))) | fatal("bad external " || image(line))
+            SYS_EXT[nm] := ["var", t]
+        }
+        return ""
+    }
+    if line ? (tab(many(' \t')) | &null, ="function", tab(many(' \t')), =".",
+               nm := tab(many(&letters ++ &digits ++ '_')), (="()" | &null),
+               r := ((tab(many(' \t')), ="raw") | ""), pos(0)) then {
+        # a built-in function: f_name(res, nargs, argv, site) and bi_name;
+        # "raw": its arguments are not dereferenced (PF_Raw)
+        put(SYS_FUNCS, [nm, if r == "raw" then 1 else 0])
+        L := [["res", "*Desc"], ["nargs", "int32"], ["argv", "*Desc"], ["site", "*Desc"]]
+        sys_cur := SYS_PROC["f_" || nm] := sysproc(L, "int32", table())
+        every f := !L do sys_cur.locals[f[1]] := f[2]
+        return "procedure f_" || nm || "(res, nargs, argv, site)"
+    }
+    if line ? (tab(many(' \t')) | &null, ="procedure", tab(many(' \t')), =".",
+               nm := tab(many(&letters ++ &digits ++ '_')), ="(",
+               inner := tab(upto(')')), =")", rest := tab(0)) then {
+        ret := if rest ? (tab(many(' \t')) | &null, =":") then sys_type(rest[upto(':', rest) + 1:0])
+                 else "void"
+        L := sys_decls(inner)
+        sys_cur := SYS_PROC[nm] := sysproc(L, ret, table())
+        every f := !L do sys_cur.locals[f[1]] := f[2]
+        args := ""
+        every f := !L do args ||:= (if *args > 0 then ", " else "") || f[1]
+        return "procedure " || nm || "(" || args || ")"
+    }
+    if /sys_cur & line ? (tab(many(' \t')) | &null, ="private", tab(many(' \t')), inner := tab(0)) then {
+        # procedures local to the module
+        every insert(SYS_PRIVATE, trimws(!split(inner, ',')))
+        return ""
+    }
+    if /sys_cur & line ? (tab(many(' \t')) | &null, ="inline", tab(many(' \t')), inner := tab(0)) then {
+        # procedures always inlined into their callers
+        every insert(SYS_INLINE, trimws(!split(inner, ',')))
+        return ""
+    }
+    if /sys_cur & line ? (tab(many(' \t')) | &null, ="global", tab(many(' \t')),
+                           inner := tab(0)) & find(":", inner) then {
+        every f := !sys_decls(inner) do SYS_GLOB[f[1]] := f[2]      # module variables
+        return ""
+    }
+    if \sys_cur & line ? (r := tab(many(' \t')) | "", ="local", tab(many(' \t')),
+                           inner := tab(0)) & find(":", inner) then {
+        args := ""
+        every f := !sys_decls(inner) do {
+            sys_cur.locals[f[1]] := f[2]
+            args ||:= (if *args > 0 then ", " else "") || f[1]
+        }
+        return r || "local " || args
+    }
+    if line ? (tab(many(' \t')) | &null, ="end", tab(many(' \t')) | &null, pos(0)) then
+        sys_cur := &null
+    return line0
+end
+
+#---------------------------------------------------------------------------
+# Types.
+#---------------------------------------------------------------------------
+
+procedure isptr(t)
+    return t[1] == "*"
+end
+
+# "[N]T": an array of N T's (N = 0: a trailing flexible array)
+procedure isarray(t)
+    return t[1] == "["
+end
+
+procedure arrlen(t)
+    return integer(t[2:upto(']', t)])
+end
+
+procedure arrelem(t)
+    return t[upto(']', t) + 1:0]
+end
+
+procedure isint(t)
+    return t == ("word" | "uword" | "int32" | "uint32" | "byte")
+end
+
+# a signature name: a pointer to a function
+procedure issig(t)
+    return \SYS_SIG[t]
+end
+
+# a type held in one machine value
+procedure isscalar(t)
+    return isint(t) | isptr(t) | t == "double" | issig(t)
+end
+
+procedure sys_layout(nm)
+    local r, off, f, a, sz, al
+    r := \SYS_REC[nm] | fatal("unknown record type " || nm)
+    if \r.size then return r
+    r.size := 0                   # guards against direct recursion
+    off := 0
+    al := 1
+    every f := !r.fields do {
+        sz := tsize(f[2])
+        a := talign(f[2])
+        off := (off + a - 1) / a * a
+        put(f, off)
+        off +:= sz
+        al <:= a
+    }
+    r.size := (off + al - 1) / al * al
+    r.align := al
+    return r
+end
+
+procedure tsize(t)
+    if isptr(t) | issig(t) then return 8
+    if isarray(t) then return arrlen(t) * tsize(arrelem(t))
+    return case t of {
+        "word" | "uword" | "double": 8
+        "int32" | "uint32": 4
+        "byte": 1
+        default: sys_layout(t).size
+    }
+end
+
+procedure talign(t)
+    if isptr(t) | issig(t) then return 8
+    if isarray(t) then return talign(arrelem(t))
+    return case t of {
+        "word" | "uword" | "double": 8
+        "int32" | "uint32": 4
+        "byte": 1
+        default: sys_layout(t).align
+    }
+end
+
+procedure llty(t)
+    if isptr(t) | issig(t) then return "ptr"
+    return case t of {
+        "word" | "uword": "i64"
+        "int32" | "uint32": "i32"
+        "byte": "i8"
+        "double": "double"
+        "void" | "noreturn": "void"
+        default: fatal("a " || t || " cannot be a value")
+    }
+end
+
+#---------------------------------------------------------------------------
+# Code generation.
+#---------------------------------------------------------------------------
+
+procedure sys_generate(ufiles)
+    local ir, uf, p, nm, e, x
+    ir := ["; generated by icnc -sys (typed Icon)"]
+    sdecls := table()
+    every uf := !ufiles do
+        every p := !uf.procs do {
+            \SYS_PROC[p.name] | fatal("procedure " || p.name || " is not typed (procedure ." ||
+                                      p.name || ")")
+            every put(ir, !sys_proc(p))
+        }
+    # built-in functions' procedure blocks (rt.h Proc, as the C FUNC macro)
+    every e := !SYS_FUNCS do {
+        nm := e[1]
+        x := "@.fname." || nm
+        put(ir, x || " = private unnamed_addr constant [" || (*nm + 1) || " x i8] c" || llstr(nm || "\0"))
+        put(ir, "@bi_" || nm || " = global { i64, i32, i32, i32, i32, i32, i32, ptr, ptr, ptr, " ||
+            "{ i64, i64 }, ptr, ptr, i32, ptr } { i64 6, i32 1, i32 -1, i32 0, i32 0, i32 0, i32 " || e[2] || ", " ||
+            "ptr null, ptr @f_" || nm || ", ptr null, { i64, i64 } { i64 " || *nm ||
+            ", i64 ptrtoint (ptr " || x || " to i64) }, ptr null, ptr null, i32 0, ptr null }, align 8")
+    }
+    every nm := !sort(SYS_GLOB) do
+        put(ir, "@" || nm[1] || " = global " ||
+            (if isscalar(nm[2]) then llty(nm[2]) else "[" || tsize(nm[2]) || " x i8]") ||
+            " zeroinitializer, align " || galign(nm[2]))
+    every nm := !sort(SYS_DATA) do put(ir, sys_dglobal(nm[1]))
+    every nm := !sort(sdecls) do put(ir, nm[2])
+    put(ir, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
+    return ir
+end
+
+procedure semit(s)
+    put(sl, "  " || s)
+    sterm := &null
+end
+
+procedure stmpv(s)
+    local t
+    t := "%t" || (stmp +:= 1)
+    semit(t || " = " || s)
+    return t
+end
+
+procedure snewblock(base)
+    return base || (sblk +:= 1)
+end
+
+procedure sstart(b)
+    if /sterm then semit("br label %" || b)
+    put(sl, b || ":")
+    sterm := &null
+end
+
+procedure sbr(b)
+    if /sterm then {
+        semit("br label %" || b)
+        sterm := 1
+    }
+end
+
+procedure sterminate(s)
+    if /sterm then {
+        semit(s)
+        sterm := 1
+    }
+end
+
+procedure sys_proc(p)
+    local sp, params, f, lv, ins, k, i, x
+    sp := SYS_PROC[p.name]
+    spname := p.name
+    sretty := sp.ret
+    sl := []
+    stmp := 0
+    sblk := 0
+    sterm := &null
+    sstack := []
+    svstack := []
+    slabs := table()
+    sjoin := table()
+    sdone := table()
+    sresume := set()
+    sallocas := []
+    svars := table()
+    params := ""
+    every i := 1 to *sp.params do {
+        f := sp.params[i]
+        params ||:= (if i > 1 then ", " else "") || llty(f[2]) || " %p" || i
+    }
+    put(sl, "define " || (if member(SYS_PRIVATE, p.name) then "internal " else "") ||
+        retty(sp.ret) || " @" || p.name || "(" || params || ")" ||
+        (if member(SYS_INLINE, p.name) then " alwaysinline" else "") || " {")
+    put(sl, "entry:")
+    # every local and parameter lives in an alloca (mem2reg makes registers)
+    every x := !p.locals do {
+        if iand(x[2], F_Argument + F_Dynamic + F_Static) = 0 then next
+        iand(x[2], F_Static) = 0 | fatal(p.name || ": static variables are not allowed")
+        f := \sp.locals[x[3]] | fatal(p.name || ": " || x[3] || " has no type")
+        lv := "%v." || x[3]
+        if isscalar(f) then semit(lv || " = alloca " || llty(f) || ", align 8")
+        else semit(lv || " = alloca [" || tsize(f) || " x i8], align " || (8 < talign(f) | 8))
+        svars[x[1]] := sysent("lv", lv, f)
+    }
+    put(sl, "")                     # (allocas made later go here)
+    sallocpos := *sl
+    every i := 1 to *sp.params do
+        semit("store " || llty(sp.params[i][2]) || " %p" || i || ", ptr %v." ||
+              sp.params[i][1] || ", align 8")
+    every ins := !p.code do sys_instr(p, ins)
+    sys_default_return()
+    put(sl, "}")
+    every x := !sallocas do sl[sallocpos] ||:= "  " || x || "\n"
+    return sl
+end
+
+# the LLVM type a procedure returns: a two-word record comes back in
+# registers, as clang returns such a C struct
+procedure retty(t)
+    if isscalar(t) | t == ("void" | "noreturn") then return llty(t)
+    tsize(t) = 16 | fatal(spname || ": cannot return a " || t)
+    return "{ i64, i64 }"
+end
+
+procedure sys_default_return()
+    if sretty == "void" then sterminate("ret void")
+    else if not isscalar(sretty) then sterminate("ret { i64, i64 } zeroinitializer")
+    else sterminate("ret " || llty(sretty) || " " ||
+                    (if isptr(sretty) | issig(sretty) then "null"
+                     else if sretty == "double" then "0.0" else "0"))
+end
+
+procedure sys_global(nm)
+    local e
+    if e := \SYS_GLOB[nm] then return sysent("lv", "@" || nm, e)
+    if \SYS_DATA[nm] then return sysent("lv", "@" || nm, sys_dtype(nm))
+    if e := \SYS_EXT[nm] then {
+        if e[1] == "var" then {
+            sdecls["@" || nm] := "@" || nm || " = external global " ||
+                (if isscalar(e[2]) then llty(e[2])
+                 else "[" || tsize(e[2]) || " x i8]")
+            return sysent("lv", "@" || nm, e[2])
+        }
+        return sysent("fn", nm)
+    }
+    if \SYS_PROC[nm] | member(SYS_INTRINSICS, nm) then
+        return sysent("fn", nm)
+    if \SYS_REC[nm] then return sysent("rec", nm)
+    fatal(spname || ": unknown name " || nm)
+end
+
+procedure sys_cstring(data)
+    local nm
+    nm := "@.s." || spname || "." || (stmp +:= 1)
+    sdecls[nm] := nm || " = private unnamed_addr constant [" || (*data + 1) || " x i8] c" ||
+                      llstr(data || "\0")
+    return nm
+end
+
+procedure spush(e)
+    put(svstack, e)
+end
+
+procedure spop()
+    return pull(svstack) | fatal(spname || ": operand stack underflow")
+end
+
+# the value of an entry: loads a scalar lvalue, gives the address of a
+# record-typed one
+procedure rval(e)
+    local v
+    case e.kind of {
+        "rv" | "null": return e
+        "joined": fatal(spname || ": the value of an if or case expression cannot be used")
+        "lv": {
+            if isarray(e.t) then return sysent("rv", e.v, "*" || arrelem(e.t))   # decays
+            if not isscalar(e.t) then return sysent("rv", e.v, "*" || e.t)
+            # A 32-bit field is loaded as an unordered atomic: the same plain
+            # load, but LLVM never merges two adjacent ones into one 64-bit
+            # load.  Merged, such a load after a 32-bit store to either half
+            # (a Frame's efp/gfp, say) cannot take the stored value from the
+            # store buffer, and stalls.  (Not for locals: those become
+            # registers.)
+            if e.t == ("int32" | "uint32") & e.v[1:4] ~== "%v." then
+                v := stmpv("load atomic i32, ptr " || e.v || " unordered, align 4")
+            else
+                v := stmpv("load " || llty(e.t) || ", ptr " || e.v || ", align " || talign(e.t))
+            case e.t of {
+                "int32": return sysent("rv", stmpv("sext i32 " || v || " to i64"), "word")
+                "byte": return sysent("rv", stmpv("zext i8 " || v || " to i64"), "word")
+                "uint32": return sysent("rv", stmpv("zext i32 " || v || " to i64"), "word")
+                default: return sysent("rv", v, e.t)
+            }
+        }
+        "fn": {
+            # a procedure as a value: its address
+            if \SYS_EXT[e.v] then sys_declare(e.v)
+            return sysent("rv", "@" || e.v, "*code")
+        }
+        default: fatal(spname || ": " || e.kind || " " || e.v || " is not a value")
+    }
+end
+
+# an operand of LLVM type llty(t) for value e
+procedure coerce(e, t)
+    e := rval(e)
+    if isptr(t) | issig(t) then {
+        if issig(e.t) then return e.v
+        if e.kind == "null" then return "null"
+        if isptr(e.t) then return e.v
+        if isint(e.t) then return stmpv("inttoptr i64 " || e.v || " to ptr")
+    } else if isint(t) then {
+        if e.kind == "null" then return "0"
+        if isptr(e.t) | issig(e.t) then e := sysent("rv", stmpv("ptrtoint ptr " || e.v || " to i64"), "word")
+        if e.t == "double" then e := sysent("rv", stmpv("fptosi double " || e.v || " to i64"), "word")
+        return case t of {
+            "int32" | "uint32": stmpv("trunc i64 " || e.v || " to i32")
+            "byte": stmpv("trunc i64 " || e.v || " to i8")
+            default: e.v
+        }
+    } else if t == "double" then {
+        if e.t == "double" then return e.v
+        if isint(e.t) then return stmpv("sitofp i64 " || e.v || " to double")
+    }
+    fatal(spname || ": cannot use a " || (\e.t | "null") || " as a " || t)
+end
+
+procedure sys_store(lv, e)
+    local src
+    lv.kind == "lv" | fatal(spname || ": assignment to a non-variable")
+    if isscalar(lv.t) then
+        semit("store " || llty(lv.t) || " " || coerce(e, lv.t) || ", ptr " || lv.v ||
+              ", align " || talign(lv.t))
+    else {
+        # a record: copy it from the record a pointer refers to
+        e := rval(e)
+        (isptr(e.t) & e.t[2:0] == lv.t) | fatal(spname || ": cannot assign to a " || lv.t)
+        semit("call void @llvm.memcpy.p0.p0.i64(ptr " || lv.v || ", ptr " || e.v ||
+              ", i64 " || tsize(lv.t) || ", i1 false)")
+    }
+end
+
+procedure ival(e)
+    e := rval(e)
+    if e.kind == "null" then return sysent("rv", "0", "word")
+    if isptr(e.t) then return sysent("rv", stmpv("ptrtoint ptr " || e.v || " to i64"), "word")
+    isint(e.t) | fatal(spname || ": integer expected, not " || e.t)
+    return e
+end
+
+procedure inttype(a, b)
+    return if a.t == "uword" | b.t == "uword" then "uword" else "word"
+end
+
+# an alloca in the entry block
+procedure sys_alloca(ty)
+    local v
+    v := "%a" || (stmp +:= 1)
+    put(sallocas, v || " = alloca " || ty || ", align 8")
+    return v
+end
+
+# failure: resume the nearest generator, or branch to the failure label of
+# the nearest enclosing mark
+procedure sys_fail()
+    local i, m
+    every i := *sstack to 1 by -1 do {
+        m := sstack[i]
+        if m.kind == "mark" then {
+            if m.label ~== "0" then {
+                while *svstack > m.depth do pull(svstack)
+                sys_enter(m.label, sstack[1:i], m.depth, 1)
+                return
+            }
+        } else {
+            sbr(m.block)
+            return
+        }
+    }
+    sys_default_return()
+end
+
+# a value that can be carried into a join: scalars in registers or in
+# variables (not fields: a failing path may not have a valid address)
+procedure joinable(e)
+    if e.kind == "rv" then return rval(e)
+    if e.kind == "lv" & isscalar(e.t) & (e.v[1:4] == "%v." | e.v[1:3] == "%a" | e.v[1] == "@") then return rval(e)
+end
+
+# branch to label L with control stack stk and operand depth; record the
+# path so that the label can merge the paths' states
+procedure sys_enter(L, stk, depth, failing)
+    local v, x, i
+    if x := \sdone[L] then {
+        # a backward branch: its state must be the label's
+        (*stk = *x[1] & not (not same_entry(stk[i := 1 to *stk], x[1][i]))) |
+            fatal(spname || " (line " || \sline || "): a generator cannot be resumed across a loop" ||
+                  " [label L" || L || ": " || stack_text(stk) || " vs " || stack_text(x[1]) || "]")
+        sbr("L" || L)
+        return
+    }
+    if /failing & depth > 0 & depth <= *svstack then v := joinable(svstack[depth])
+    if /sterm then {
+        put(sl, "")
+        /sjoin[L] := []
+        put(sjoin[L], syspath(*sl, copy(stk), depth, v, copy(svstack)))
+        sbr("L" || L)
+    }
+end
+
+# two control stack entries are the same frame: identical, or marks with
+# the same failure label and operand depth
+procedure same_entry(a, b)
+    if a === b then return
+    if a.kind == b.kind == "mark" & a.label == b.label & a.depth = b.depth then return
+end
+
+# the resumption block of the topmost resumable entry of a stack suffix
+procedure resumer(T)
+    local i
+    every i := *T to 1 by -1 do
+        if T[i].kind ~== "mark" then return T[i].block
+        else if T[i].label ~== "0" then return "L" || T[i].label
+end
+
+# label L: merge the states of the paths that reach it
+procedure sys_label(L)
+    local paths, P, n, i, ok, D, path, ids, dyn, rs, fb, cases, id, tgt, t, jv, saved, x
+    if /sterm then sys_enter(L, sstack, *svstack)
+    paths := \sjoin[L] | []
+    if *paths = 0 then {
+        if member(sresume, L) & x := \slabs[L] then {
+            # the next alternative of an alternation: reached by resuming it,
+            # with the state below its expression frame
+            sstack := copy(x[1])
+            while *svstack > x[2] do pull(svstack)
+            sdone[L] := [copy(sstack)]
+            sterm := 1
+            sstart("L" || L)
+            return
+        }
+        # no path reaches the label: the code after it is dead until a
+        # label that is reached (a loop head is always reached from above)
+        sterm := 1
+        return
+    }
+    # the common prefix of the control stacks
+    P := paths[1].stack
+    every path := paths[2 to *paths] do {
+        n := 0
+        while n < *P & n < *path.stack & same_entry(P[n + 1], path.stack[n + 1]) do n +:= 1
+        P := P[1:n + 1]
+    }
+    ok := 1
+    every path := !paths do if *path.stack > *P then ok := &null
+    D := paths[1].depth
+    every path := !paths do D >:= path.depth
+    saved := sl
+    if /ok then {
+        # different generators are live on different paths: a state variable
+        # records which, and resuming switches on it
+        dyn := sys_alloca("i32")
+        rs := snewblock("rs")
+        fb := snewblock("rsfail")
+        ids := table()
+        cases := ""
+        every path := !paths do {
+            tgt := resumer(path.stack[*P + 1:0]) | &null     # (a failed := keeps the old value)
+            if /tgt then id := 0
+            else if not (id := \ids[tgt]) then {
+                id := ids[tgt] := *ids + 1
+                cases ||:= "i32 " || id || ", label %" || tgt || " "
+            }
+            sl[path.ph] ||:= "  store i32 " || id || ", ptr " || dyn || "\n"
+        }
+        put(sl, rs || ":")
+        sterm := &null
+        t := stmpv("load i32, ptr " || dyn || ", align 4")
+        semit("switch i32 " || t || ", label %" || fb || " [ " || cases || "]")
+        sterm := 1
+        put(sl, fb || ":")
+        sterm := &null
+        sstack := copy(P)
+        svstack := copy(paths[1].vstack)
+        sys_fail()
+        sstack := P ||| [sysmark("dyn", "0", D, rs)]
+    } else sstack := copy(P)
+    # the operand stack: the first path's, with a value carried in a variable
+    svstack := copy(paths[1].vstack)
+    while *svstack > D do pull(svstack)
+    if D > 0 & D <= *svstack then {
+        t := &null
+        every path := !paths do {
+            if path.depth ~= D | /path.val then { t := "no"; break }
+            if /t then t := path.val.t
+            else if t ~== path.val.t then {
+                if isint(t) & isint(path.val.t) then t := "word"
+                else if (isptr(t) | issig(t)) & (isptr(path.val.t) | issig(path.val.t)) then &null
+                else { t := "no"; break }
+            }
+        }
+        if t ~== "no" then {
+            jv := sys_alloca(llty(t))
+            every path := !paths do
+                sl[path.ph] ||:= "  store " || llty(t) || " " || coerce(path.val, t) || ", ptr " || jv || "\n"
+            svstack[D] := sysent("lv", jv, t)
+        } else svstack[D] := sysent("joined")
+    }
+    sdone[L] := [copy(sstack)]
+    sterm := 1
+    sstart("L" || L)
+end
+
+# a condition: branch to a fresh block if c (an i1) holds, else fail
+procedure sys_cond(c)
+    local ok, no, vs
+    ok := snewblock("ok")
+    no := snewblock("no")
+    semit("br i1 " || c || ", label %" || ok || ", label %" || no)
+    sterm := 1
+    put(sl, no || ":")
+    sterm := &null
+    vs := copy(svstack)
+    sys_fail()
+    svstack := vs
+    put(sl, ok || ":")
+    sterm := &null
+end
+
+procedure sys_instr(p, ins)
+    local op, a, e, x, y, r, t, L, s, f, rec, n, args, fn, cc, ext, k
+    op := ins.op
+    a := ins.args
+    if op == "line" then sline := a[1]
+    if op == ("line" | "colm" | "synt" | "filen" | "declend" | "end") then return
+    if \getenv("ICNC_SYSDEBUG") then
+        write(&errout, (if \sterm then "  (dead) " else "  "), op, " ", (a[1] | ""), "   [", stack_text(sstack), "] v", *svstack)
+    if \sterm & op ~== "lab" then return            # unreachable code
+    case op of {
+        "mark": {
+            /slabs[a[1][2:0]] := [copy(sstack), *svstack]
+            put(sstack, sysmark("mark", a[1][2:0], *svstack))
+        }
+        "mark0": put(sstack, sysmark("mark", "0", *svstack))
+        "unmark": {
+            # pops the expression frame and the generators inside it
+            repeat {
+                e := pull(sstack) | fatal(spname || ": unbalanced unmark")
+                if e.kind == "mark" then break
+            }
+            while *svstack > e.depth do pull(svstack)
+        }
+        "esusp": {
+            # the expression frame becomes a generator: resuming it fails into
+            # its failure label (the next alternative)
+            every x := *sstack to 1 by -1 do
+                if sstack[x].kind == "mark" then {
+                    insert(sresume, sstack[x].label)
+                    sstack[x] := sysmark("gen", sstack[x].label, sstack[x].depth, "L" || sstack[x].label)
+                    break
+                }
+        }
+        "efail": sys_fail()
+        "goto": sys_enter(a[1][2:0], sstack, *svstack)
+        "lab": sys_label(a[1][2:0])
+        "push1": spush(sysent("rv", "1", "word"))
+        "toby": sys_toby()
+        "pnull": spush(sysent("null"))
+        "keywd": {
+            a[1] == "null" | fatal(spname || ": &" || a[1] || " is not allowed")
+            spush(sysent("null"))
+        }
+        "int": {
+            x := p.consts[integer(a[1])]
+            x[1] == "int" | fatal(spname || ": only integer constants are allowed")
+            x := integer(x[2])
+            if x >= 2 ^ 63 then x -:= 2 ^ 64            # e.g. 16rFFFFFFFFFFFFFFFF
+            # (iconx converts -2^63 to a string wrongly)
+            spush(sysent("rv", if x = -(2 ^ 63) then "-9223372036854775808" else string(x), "word"))
+        }
+        "real": {
+            x := p.consts[integer(a[1])]
+            spush(sysent("rv", decimal_hex(x[2]), "double"))
+        }
+        "str": {
+            # a C string: a NUL-terminated private constant
+            x := p.consts[integer(a[1])]
+            spush(sysent("rv", sys_cstring(x[2]), "*byte"))
+        }
+        "var": {
+            x := p.locals[integer(a[1]) + 1]
+            if e := \svars[x[1]] then spush(e)
+            else spush(sys_global(x[3]))
+        }
+        "pop": spop()
+        "dup": {
+            e := spop()
+            spush(e)
+            spush(sysent("null"))
+            spush(e)
+        }
+        "field": {
+            e := rval(spop())
+            spop()
+            (isptr(e.t) & rec := sys_layout(e.t[2:0])) |
+                fatal(spname || ": ." || a[1] || " of a non-record")
+            every f := !rec.fields do
+                if f[1] == a[1] then {
+                    x := if f[3] = 0 then e.v
+                          else stmpv("getelementptr inbounds i8, ptr " || e.v || ", i64 " || f[3])
+                    spush(sysent("lv", x, f[2]))
+                    return
+                }
+            fatal(spname || ": " || e.t[2:0] || " has no field " || a[1])
+        }
+        "subsc": {
+            y := ival(spop())
+            e := rval(spop())
+            spop()
+            isptr(e.t) | fatal(spname || ": subscript of a non-pointer")
+            t := e.t[2:0]
+            x := stmpv("mul i64 " || y.v || ", " || tsize(t))
+            spush(sysent("lv", stmpv("getelementptr inbounds i8, ptr " || e.v || ", i64 " || x), t))
+        }
+        "asgn": {
+            y := spop()
+            x := spop()
+            spop()
+            sys_store(x, y)
+            spush(x)
+        }
+        "plus" | "minus" | "mult" | "div" | "mod": {
+            y := rval(spop())
+            x := rval(spop())
+            spop()
+            if op == ("plus" | "minus") & isptr(\x.t) & isint(\y.t) then {
+                # pointer arithmetic counts bytes and keeps the pointer's type
+                r := if op == "plus" then y.v else stmpv("sub i64 0, " || y.v)
+                spush(sysent("rv", stmpv("getelementptr i8, ptr " || x.v || ", i64 " || r), x.t))
+                return
+            }
+            if x.t == "double" | y.t == "double" then {
+                s := case op of {
+                    "plus": "fadd"; "minus": "fsub"; "mult": "fmul"; "div": "fdiv"; "mod": "frem"
+                }
+                spush(sysent("rv", stmpv(s || " double " || coerce(x, "double") || ", " ||
+                                         coerce(y, "double")), "double"))
+                return
+            }
+            x := ival(x)
+            y := ival(y)
+            t := inttype(x, y)
+            s := case op of {
+                "plus": "add"
+                "minus": "sub"
+                "mult": "mul"
+                "div": if t == "uword" then "udiv" else "sdiv"
+                "mod": if t == "uword" then "urem" else "srem"
+            }
+            spush(sysent("rv", stmpv(s || " i64 " || x.v || ", " || y.v), t))
+        }
+        "neg": {
+            x := rval(spop())
+            spop()
+            if x.t == "double" then spush(sysent("rv", stmpv("fneg double " || x.v), "double"))
+            else {
+                x := ival(x)
+                spush(sysent("rv", stmpv("sub i64 0, " || x.v), x.t))
+            }
+        }
+        "numeq" | "numne" | "numlt" | "numle" | "numgt" | "numge": {
+            y := rval(spop())
+            x := rval(spop())
+            spop()
+            if (isptr(\x.t) | issig(\x.t) | x.kind == "null") &
+                (isptr(\y.t) | issig(\y.t) | y.kind == "null") then {
+                # pointers: equality, or unsigned order (addresses)
+                cc := case op of {
+                    "numeq": "eq"
+                    "numne": "ne"
+                    "numlt": "ult"
+                    "numle": "ule"
+                    "numgt": "ugt"
+                    "numge": "uge"
+                }
+                r := stmpv("icmp " || cc || " ptr " || coerce(x, "*byte") || ", " || coerce(y, "*byte"))
+            } else if x.t == "double" | y.t == "double" then {
+                cc := case op of {
+                    "numeq": "oeq"; "numne": "une"; "numlt": "olt"; "numle": "ole"
+                    "numgt": "ogt"; "numge": "oge"
+                }
+                r := stmpv("fcmp " || cc || " double " || coerce(x, "double") || ", " ||
+                           coerce(y, "double"))
+            } else {
+                x := ival(x)
+                y := ival(y)
+                t := inttype(x, y)
+                cc := case op of {
+                    "numeq": "eq"
+                    "numne": "ne"
+                    "numlt": if t == "uword" then "ult" else "slt"
+                    "numle": if t == "uword" then "ule" else "sle"
+                    "numgt": if t == "uword" then "ugt" else "sgt"
+                    "numge": if t == "uword" then "uge" else "sge"
+                }
+                r := stmpv("icmp " || cc || " i64 " || x.v || ", " || y.v)
+            }
+            sys_cond(r)
+            spush(y)
+        }
+        "nonnull" | "null": {
+            e := rval(spop())
+            spop()
+            if e.kind == "null" then r := if op == "null" then "true" else "false"
+            else if isptr(e.t) | issig(e.t) then
+                r := stmpv("icmp " || (if op == "null" then "eq" else "ne") || " ptr " || e.v || ", null")
+            else
+                r := stmpv("icmp " || (if op == "null" then "eq" else "ne") || " i64 " ||
+                           ival(e).v || ", 0")
+            sys_cond(r)
+            spush(e)
+        }
+        "invoke": sys_invoke(integer(a[1]))
+        "pret": {
+            e := spop()
+            if sretty == "void" then sterminate("ret void")
+            else if not isscalar(sretty) then {
+                # a record by value: its two words
+                e := rval(e)
+                (isptr(e.t) & e.t[2:0] == sretty) | fatal(spname || ": must return a " || sretty)
+                x := stmpv("load i64, ptr " || e.v || ", align 8")
+                y := stmpv("load i64, ptr " || stmpv("getelementptr inbounds i8, ptr " || e.v || ", i64 8") ||
+                           ", align 8")
+                r := stmpv("insertvalue { i64, i64 } undef, i64 " || x || ", 0")
+                sterminate("ret { i64, i64 } " || stmpv("insertvalue { i64, i64 } " || r || ", i64 " || y || ", 1"))
+            } else sterminate("ret " || llty(sretty) || " " || coerce(e, sretty))
+        }
+        "pfail": sys_default_return()
+        default: fatal(spname || ": " || op || " is not allowed in a typed procedure")
+    }
+end
+
+procedure sys_invoke(n)
+    local args, fn, i, x, y, sig, ret, s, r, v, callee
+    args := []
+    every 1 to n do push(args, spop())
+    fn := spop()
+    if fn.kind ~== "fn" then {
+        # an indirect call, through a value whose type is a signature
+        fn := rval(fn)
+        x := issig(\fn.t) | fatal(spname || ": call of a non-procedure")
+        sys_call(fn.v, x[1], x[2], args)
+        return
+    }
+    case fn.v of {
+        "sizeof": {
+            (n = 1 & args[1].kind == "rec") | fatal(spname || ": sizeof(record name)")
+            spush(sysent("rv", string(sys_layout(args[1].v).size), "word"))
+            return
+        }
+        "iand" | "ior" | "ixor": {
+            n = 2 | fatal(spname || ": " || fn.v || " takes two arguments")
+            x := ival(args[1])
+            y := ival(args[2])
+            s := case fn.v of { "iand": "and"; "ior": "or"; "ixor": "xor" }
+            spush(sysent("rv", stmpv(s || " i64 " || x.v || ", " || y.v), inttype(x, y)))
+            return
+        }
+        "checked_add" | "checked_sub" | "checked_mul": {
+            # checked arithmetic: fails on overflow
+            x := ival(args[1])
+            y := ival(args[2])
+            s := case fn.v of { "checked_add": "sadd"; "checked_sub": "ssub"; "checked_mul": "smul" }
+            r := stmpv("call { i64, i1 } @llvm." || s || ".with.overflow.i64(i64 " || x.v ||
+                       ", i64 " || y.v || ")")
+            sdecls["llvm." || s] := "declare { i64, i1 } @llvm." || s || ".with.overflow.i64(i64, i64)"
+            v := stmpv("extractvalue { i64, i1 } " || r || ", 1")
+            sys_cond(stmpv("xor i1 " || v || ", true"))
+            spush(sysent("rv", stmpv("extractvalue { i64, i1 } " || r || ", 0"), "word"))
+            return
+        }
+        "unsigned_add" | "unsigned_sub" | "unsigned_mul" | "unsigned_div" | "unsigned_rem" |
+        "shift_left" | "shift_right" | "shift_right_arith": {
+            n = 2 | fatal(spname || ": " || fn.v || " takes two arguments")
+            x := ival(args[1])
+            y := ival(args[2])
+            s := case fn.v of {
+                "unsigned_add": "add"; "unsigned_sub": "sub"; "unsigned_mul": "mul"
+                "unsigned_div": "udiv"; "unsigned_rem": "urem"
+                "shift_left": "shl"; "shift_right": "lshr"; "shift_right_arith": "ashr"
+            }
+            spush(sysent("rv", stmpv(s || " i64 " || x.v || ", " || y.v),
+                         if fn.v == "shift_right_arith" then "word" else "uword"))
+            return
+        }
+        "unsigned_lt" | "unsigned_le" | "unsigned_gt" | "unsigned_ge": {
+            # unsigned comparisons: fail, or produce the right operand
+            x := ival(args[1])
+            y := ival(args[2])
+            s := case fn.v of { "unsigned_lt": "ult"; "unsigned_le": "ule"; "unsigned_gt": "ugt"; "unsigned_ge": "uge" }
+            sys_cond(stmpv("icmp " || s || " i64 " || x.v || ", " || y.v))
+            spush(y)
+            return
+        }
+        "sjlj_longjmp": {
+            # resume the setjmp point the compiled code recorded in the buffer
+            x := rval(args[1])
+            sdecls["llvm.longjmp"] := "declare void @llvm.eh.sjlj.longjmp(ptr)"
+            semit("call void @llvm.eh.sjlj.longjmp(ptr " || coerce(x, "*byte") || ")")
+            sterminate("unreachable")
+            spush(sysent("null"))
+            return
+        }
+        "atomic_or" | "atomic_xchg": {
+            # atomically: *p |= v (or *p := v); produces the old value
+            x := rval(args[1])
+            y := ival(args[2])
+            s := if fn.v == "atomic_or" then "or" else "xchg"
+            spush(sysent("rv", stmpv("atomicrmw " || s || " ptr " || coerce(x, "*byte") || ", i64 " ||
+                                     y.v || " seq_cst"), "uword"))
+            return
+        }
+        "stack_alloc": {
+            # n bytes on the native stack, freed when the procedure returns
+            x := ival(args[1])
+            spush(sysent("rv", stmpv("alloca i8, i64 " || x.v || ", align 16"), "*byte"))
+            return
+        }
+        "popcount": {
+            x := ival(args[1])
+            sdecls["llvm.ctpop"] := "declare i64 @llvm.ctpop.i64(i64)"
+            spush(sysent("rv", stmpv("call i64 @llvm.ctpop.i64(i64 " || x.v || ")"), "word"))
+            return
+        }
+        "addr": {
+            # the address of a variable or field
+            args[1].kind == "lv" | fatal(spname || ": addr() of a non-variable")
+            spush(sysent("rv", args[1].v, "*" || args[1].t))
+            return
+        }
+        "real_bits" | "bits_real": {
+            # reinterpret a double as a word and back
+            x := rval(args[1])
+            if fn.v == "real_bits" then
+                spush(sysent("rv", stmpv("bitcast double " || coerce(x, "double") || " to i64"), "word"))
+            else
+                spush(sysent("rv", stmpv("bitcast i64 " || ival(x).v || " to double"), "double"))
+            return
+        }
+        "tail_transfer": {
+            # in a step function (procedure .p(f:*Frame)): continue in frame
+            # nf, as compiled code does, with a tail call of its code
+            sretty == "void" | fatal(spname || ": tail_transfer outside a step function")
+            x := coerce(rval(args[1]), "*byte")
+            y := stmpv("load ptr, ptr " || x || ", align 8")
+            semit("musttail call void " || y || "(ptr " || x || ")")
+            sterminate("ret void")
+            spush(sysent("null"))
+            return
+        }
+        "float_round": {
+            # a double rounded to single precision (C's float arithmetic)
+            x := coerce(rval(args[1]), "double")
+            x := stmpv("fptrunc double " || x || " to float")
+            spush(sysent("rv", stmpv("fpext float " || x || " to double"), "double"))
+            return
+        }
+        "icom": {
+            x := ival(args[1])
+            spush(sysent("rv", stmpv("xor i64 " || x.v || ", -1"), x.t))
+            return
+        }
+        "ishift": {
+            x := ival(args[1])
+            y := ival(args[2])
+            r := stmpv("shl i64 " || x.v || ", " || y.v)
+            s := stmpv("sub i64 0, " || y.v)
+            v := stmpv((if x.t == "uword" then "lshr" else "ashr") || " i64 " || x.v || ", " || s)
+            y := stmpv("icmp sge i64 " || y.v || ", 0")
+            spush(sysent("rv", stmpv("select i1 " || y || ", i64 " || r || ", i64 " || v), x.t))
+            return
+        }
+    }
+    if x := \SYS_PROC[fn.v] then {
+        sig := []
+        every put(sig, (!x.params)[2])
+        ret := x.ret
+        callee := "@" || fn.v
+    } else {
+        x := SYS_EXT[fn.v]
+        sig := x[2]
+        ret := x[3]
+        sys_declare(fn.v)
+        callee := "@" || fn.v
+    }
+    sys_call(callee, sig, ret, args)
+end
+
+procedure sys_declare(nm)
+    local x, s, i
+    x := SYS_EXT[nm]
+    s := ""
+    every i := 1 to *x[2] do s ||:= (if i > 1 then ", " else "") || (if x[2][i] == "..." then "..." else llty(x[2][i]))
+    sdecls[nm] := "declare " || (if isscalar(x[3]) | x[3] == ("void" | "noreturn") then llty(x[3])
+                                 else "{ i64, i64 }") || " @" || nm || "(" || s || ")"
+end
+
+# call callee (an LLVM function or pointer) with signature sig (which may
+# end in "..."), returning ret; pushes the result
+procedure sys_call(callee, sig, ret, args)
+    local nfixed, s, i, a, r, fty, v
+    nfixed := if sig[-1] == "..." then *sig - 1 else *sig
+    if *args < nfixed | (*args > nfixed & sig[-1] ~== "...") then
+        fatal(spname || ": " || callee || " takes " || nfixed || " arguments")
+    s := ""
+    every i := 1 to *args do {
+        if i <= nfixed then
+            s ||:= (if i > 1 then ", " else "") || llty(sig[i]) || " " || coerce(args[i], sig[i])
+        else {
+            # a variadic argument passes as its own type
+            a := rval(args[i])
+            if a.kind == "null" then a := sysent("rv", "null", "*byte")
+            s ||:= ", " || llty(a.t) || " " || a.v
+        }
+    }
+    fty := retty(ret)
+    if sig[-1] == "..." then {
+        fty ||:= " ("
+        every i := 1 to nfixed do fty ||:= (if i > 1 then ", " else "") || llty(sig[i])
+        fty ||:= (if nfixed > 0 then ", " else "") || "...)"
+    }
+    if ret == ("void" | "noreturn") then {
+        semit("call " || fty || " " || callee || "(" || s || ")")
+        if ret == "noreturn" then sterminate("unreachable")
+        spush(sysent("null"))
+    } else if not isscalar(ret) then {
+        # a two-word record returned by value: into a temporary
+        r := stmpv("call " || fty || " " || callee || "(" || s || ")")
+        v := sys_alloca("[16 x i8]")
+        semit("store i64 " || stmpv("extractvalue { i64, i64 } " || r || ", 0") || ", ptr " || v || ", align 8")
+        semit("store i64 " || stmpv("extractvalue { i64, i64 } " || r || ", 1") || ", ptr " ||
+              stmpv("getelementptr inbounds i8, ptr " || v || ", i64 8") || ", align 8")
+        spush(sysent("lv", v, ret))
+    } else {
+        r := stmpv("call " || fty || " " || callee || "(" || s || ")")
+        spush(case ret of {
+           "int32": sysent("rv", stmpv("sext i32 " || r || " to i64"), "word")
+           "uint32": sysent("rv", stmpv("zext i32 " || r || " to i64"), "word")
+           "byte": sysent("rv", stmpv("zext i8 " || r || " to i64"), "word")
+           default: sysent("rv", r, ret)
+        })
+    }
+end
+
+# i := from to limit by step: a counting generator
+procedure sys_toby()
+    local stp, lim, from, cnt, head, nxt, body, c, up, vl, vs, sv, lv
+    stp := ival(spop())
+    lim := ival(spop())
+    from := ival(spop())
+    spop()
+    # the state lives in variables: resumption can be reached through a
+    # dispatch block that the computations of these values do not dominate
+    cnt := sys_alloca("i64")
+    vl := sys_alloca("i64")
+    vs := sys_alloca("i64")
+    semit("store i64 " || from.v || ", ptr " || cnt || ", align 8")
+    semit("store i64 " || lim.v || ", ptr " || vl || ", align 8")
+    semit("store i64 " || stp.v || ", ptr " || vs || ", align 8")
+    head := snewblock("tb")
+    nxt := snewblock("tbnext")
+    sbr(head)
+    # resuming: step the counter
+    put(sl, nxt || ":")
+    sterm := &null
+    c := stmpv("load i64, ptr " || cnt || ", align 8")
+    sv := stmpv("load i64, ptr " || vs || ", align 8")
+    semit("store i64 " || stmpv("add i64 " || c || ", " || sv) || ", ptr " || cnt || ", align 8")
+    sbr(head)
+    put(sl, head || ":")
+    sterm := &null
+    c := stmpv("load i64, ptr " || cnt || ", align 8")
+    sv := stmpv("load i64, ptr " || vs || ", align 8")
+    lv := stmpv("load i64, ptr " || vl || ", align 8")
+    up := stmpv("icmp sge i64 " || sv || ", 0")
+    c := stmpv("select i1 " || up || ", i1 " || stmpv("icmp sle i64 " || c || ", " || lv) ||
+               ", i1 " || stmpv("icmp sge i64 " || c || ", " || lv))
+    sys_cond(c)
+    spush(sysent("lv", cnt, "word"))
+    put(sstack, sysmark("gen", "0", *svstack, nxt))
+end
+# a double as LLVM's hexadecimal constant (decimal ones must be exact)
+procedure real_hex(r)
+    local sg, e, m, bits, h, k
+    if r = 0.0 then return "0x0000000000000000"
+    sg := 0
+    if r < 0.0 then { sg := 1; r := -r }
+    e := 0
+    while r >= 2.0 do { r /:= 2.0; e +:= 1 }
+    while r < 1.0 do { r *:= 2.0; e -:= 1 }
+    (-1022 <= e <= 1023) | fatal(spname || ": real constant out of range")
+    m := integer((r - 1.0) * 2 ^ 52)
+    bits := sg * 2 ^ 63 + (e + 1023) * 2 ^ 52 + m
+    h := ""
+    every 1 to 16 do {
+        k := bits % 16
+        h := "0123456789ABCDEF"[k + 1] || h
+        bits /:= 16
+    }
+    return "0x" || h
+end
+
+# a decimal constant's exact IEEE double, as LLVM's hex form; computed with
+# large integers (round to nearest, ties to even) so that it does not depend
+# on the host's string-to-real conversion (Icon 9.5's iconx can be 1 ulp off)
+procedure decimal_hex(text)
+    local neg, m, e, n, d, s, q, r, t, bn, bd, bits, h, k
+    neg := 0
+    m := 0
+    e := 0
+    text ? {
+        if ="-" then neg := 1 else ="+"
+        m := tab(many(&digits)) | ""
+        if ="." then {
+            t := tab(many(&digits)) | ""
+            m ||:= t
+            e := -*t
+        }
+        m := integer(m) | 0
+        if tab(any('eE')) then e +:= integer(tab(0))
+        pos(0) | fatal(spname || ": bad real constant " || image(text))
+    }
+    if m = 0 then return if neg = 1 then "0x8000000000000000" else "0x0000000000000000"
+    if e >= 0 then { n := m * 10 ^ e; d := 1 }
+    else { n := m; d := 10 ^ -e }
+    # s: the scale with 2^52 <= n * 2^s / d < 2^53
+    bn := 0; t := 1; while t <= n do { t *:= 2; bn +:= 1 }
+    bd := 0; t := 1; while t <= d do { t *:= 2; bd +:= 1 }
+    s := 53 - (bn - bd)
+    repeat {
+        if s >= 0 then { t := n * 2 ^ s; q := t / d; r := t - q * d; t := d }
+        else { t := d * 2 ^ -s; q := n / t; r := n - q * t }
+        if q >= 2 ^ 53 then s -:= 1
+        else if q < 2 ^ 52 then s +:= 1
+        else break
+    }
+    if 2 * r > t | (2 * r = t & q % 2 = 1) then q +:= 1
+    if q = 2 ^ 53 then { q /:= 2; s -:= 1 }
+    (-1022 <= 52 - s <= 1023) | fatal(spname || ": real constant out of range " || image(text))
+    bits := neg * 2 ^ 63 + (52 - s + 1023) * 2 ^ 52 + (q - 2 ^ 52)
+    h := ""
+    every 1 to 16 do {
+        k := bits % 16
+        h := "0123456789ABCDEF"[k + 1] || h
+        bits /:= 16
+    }
+    return "0x" || h
+end
+
+procedure stack_text(stk)
+    local t, e
+    t := ""
+    every e := !stk do t ||:= e.kind || ":" || e.label || ":" || e.depth || " "
+    return t
+end
+
+# a module variable's alignment: as the x86-64 ABI gives C globals (16 for
+# 16 bytes or more, which C code compiled against them may rely on)
+procedure galign(t)
+    if tsize(t) >= 16 then return 16 < talign(t) | 16
+    return 8 < talign(t) | 8
+end
+
+#---------------------------------------------------------------------------
+# Initialized module variables (data and const).
+#---------------------------------------------------------------------------
+
+# a line's items
+procedure sys_items(line, L)
+    local tok
+    line ? repeat {
+        tab(many(' \t,'))
+        if pos(0) | ="#" then break
+        if ="\"" then put(L, sysitem("str", sys_strlit()))
+        else {
+            tok := trimws(tab(upto(',#') | 0))
+            if *tok > 0 then put(L, sys_item(tok))
+        }
+    }
+end
+
+# the rest of a string literal (after its opening quote), with Icon's escapes
+procedure sys_strlit()
+    local s, c, d
+    s := ""
+    repeat {
+        s ||:= tab(upto('\\"')) | fatal("unterminated string in initializer")
+        if ="\"" then return s
+        move(1)
+        c := move(1) | fatal("bad escape in initializer")
+        s ||:= case c of {
+            "n" | "l": "\n"
+            "t": "\t"
+            "r": "\r"
+            "b": "\b"
+            "f": "\f"
+            "v": "\v"
+            "e": "\e"
+            "d": "\d"
+            "x": {
+                d := tab(many('0123456789abcdefABCDEF')) | fatal("bad \\x escape in initializer")
+                if *d > 2 then { move(2 - *d); d := d[1:3] }
+                char(integer("16r" || d))
+            }
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7": {
+                d := c || (tab(many('01234567')) | "")
+                if *d > 3 then { move(3 - *d); d := d[1:4] }
+                char(integer("8r" || d) % 256)
+            }
+            default: c
+        }
+    }
+end
+
+procedure sys_item(tok)
+    local a, b, s
+    tok := trimws(tok)
+    if tok == "&null" then return sysitem("null")
+    if s := \SYS_DEFS[tok] then {
+        if s[1] == "\"" then return s[2:0] ? sysitem("str", sys_strlit())
+        return sys_item(s)
+    }
+    if tok ? (a := tab(upto('+')), move(1), b := tab(0)) & *trimws(a) > 0 then {
+        a := sys_item(a)
+        b := sys_item(b)
+        a.kind == b.kind == "int" | fatal("cannot add " || image(tok))
+        return sysitem("int", a.v + b.v)
+    }
+    if (find("r", tok) | not upto('.eE', tok)) & a := integer(tok) then return sysitem("int", a)
+    if real(tok) then return sysitem("real", tok)
+    if tok ? (tab(any(&letters ++ '_')), tab(many(&letters ++ &digits ++ '_')) | &null, pos(0)) then
+        return sysitem("name", tok)
+    fatal("bad initializer " || image(tok))
+end
+
+# an initialized variable's type, with the length of a [ ]T worked out
+procedure sys_dtype(nm)
+    local d, et, L, n
+    d := SYS_DATA[nm]
+    if d[1] ? (="[]", et := tab(0)) then {
+        L := copy(d[2])
+        n := 0
+        if et == "byte" & L[1].kind == "str" then n := *L[1].v + 1      # a C string
+        while *L > 0 do {
+            sys_dconst(et, L, 1)
+            n +:= 1
+        }
+        d[1] := "[" || n || "]" || et
+    }
+    return d[1]
+end
+
+procedure sys_dglobal(nm)
+    local t, c
+    t := sys_dtype(nm)
+    spname := "data." || nm
+    stmp := 0
+    c := sys_dconst(t, copy(SYS_DATA[nm][2]))
+    return "@" || nm || " = " || (if \SYS_DATA[nm][3] then "constant " else "global ") ||
+             c[1] || " " || c[2] || ", align " || galign(t)
+end
+
+# [LLVM type, LLVM value] of a t made of the items at the front of L,
+# which it removes; with dry set, only removes them
+procedure sys_dconst(t, L, dry)
+    local n, et, ty, vs, c, r, f, off, tys, it
+    if isarray(t) then {
+        n := arrlen(t)
+        et := arrelem(t)
+        if n = 0 then return ["[0 x i8]", "zeroinitializer"]
+        if et == "byte" & L[1].kind == "str" then {
+            # a byte array from a string, padded with NULs
+            it := pop(L)
+            *it.v <= n | fatal(spname || ": string too long for " || t)
+            return if /dry then ["[" || n || " x i8]", "c" || llstr(left(it.v, n, "\0"))]
+        }
+        vs := ""
+        every 1 to n do {
+            c := sys_dconst(et, L, dry)
+            if /dry then vs ||:= (if *vs > 0 then ", " else "") || c[1] || " " || c[2]
+        }
+        return if /dry then ["[" || n || " x " || c[1] || "]", "[" || vs || "]"]
+    }
+    if isscalar(t) then {
+        it := pop(L) | &null
+        return if /dry then [llty(t), sys_dleaf(t, it)]
+    }
+    r := sys_layout(t)
+    if t == "Desc" & L[1].kind == "str" then {
+        # a string descriptor
+        it := pop(L)
+        if \dry then return
+        return ["<{ i64, i64 }>", "<{ i64 " || *it.v || ", i64 ptrtoint (ptr " ||
+                sys_cstring(it.v) || " to i64) }>"]
+    }
+    tys := vs := ""
+    off := 0
+    every f := !r.fields do {
+        if f[3] > off then {
+            tys ||:= ", [" || (f[3] - off) || " x i8]"
+            vs ||:= ", [" || (f[3] - off) || " x i8] zeroinitializer"
+        }
+        c := sys_dconst(f[2], L, dry)
+        if /dry then {
+            tys ||:= ", " || c[1]
+            vs ||:= ", " || c[1] || " " || c[2]
+        }
+        off := f[3] + tsize(f[2])
+    }
+    if r.size > off then {
+        tys ||:= ", [" || (r.size - off) || " x i8]"
+        vs ||:= ", [" || (r.size - off) || " x i8] zeroinitializer"
+    }
+    return if /dry then ["<{ " || tys[3:0] || " }>", "<{ " || vs[3:0] || " }>"]
+end
+
+procedure sys_dleaf(t, it)
+    local ty, v, bits
+    ty := llty(t)
+    if /it | it.kind == "null" then
+        return case ty of { "ptr": "null"; "double": "0.0"; default: "0" }
+    if ty == "double" then {
+        it.kind == ("int" | "real") | fatal(spname || ": a real expected")
+        return decimal_hex(string(it.v))
+    }
+    if it.kind == "str" then v := sys_cstring(it.v)
+    else if it.kind == "name" then v := sys_daddr(it.v)
+    if ty == "ptr" then {
+        if \v then return v
+        it.kind == "int" & it.v = 0 | fatal(spname || ": an address expected")
+        return "null"
+    }
+    if \v then {
+        ty == "i64" | fatal(spname || ": an address needs a word")
+        return "ptrtoint (ptr " || v || " to i64)"
+    }
+    it.kind == "int" | fatal(spname || ": an integer expected")
+    bits := case ty of { "i64": 64; "i32": 32; "i8": 8 }
+    v := it.v % 2 ^ bits
+    if v < 0 then v +:= 2 ^ bits
+    if v >= 2 ^ (bits - 1) then v -:= 2 ^ bits
+    return v
+end
+
+# the address of a named procedure or variable, for an initializer
+procedure sys_daddr(nm)
+    local e
+    if \SYS_PROC[nm] | \SYS_GLOB[nm] | \SYS_DATA[nm] then return "@" || nm
+    if nm ? (="bi_", e := tab(0)) & (!SYS_FUNCS)[1] == e then return "@" || nm
+    if e := \SYS_EXT[nm] then {
+        if e[1] == "fn" then sys_declare(nm) else sys_global(nm)
+        return "@" || nm
+    }
+    fatal(spname || ": unknown name " || nm || " in an initializer")
+end

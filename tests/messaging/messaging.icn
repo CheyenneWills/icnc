@@ -1,0 +1,45 @@
+# -U
+# Unicon messaging files (HTTP, HTTPS, SMTP, POP); run by messaging.sh,
+# which starts local servers (msgservers.py)
+procedure main()
+   local m, k, n
+   # HTTP GET, headers, key()
+   m := open("http://127.0.0.1:18080/hello.txt", "m") | stop("open failed")
+   write("status ", m["Status-Code"], " ", m["Reason-Phrase"], " len ", m["content-length"])
+   while write("got: ", read(m))
+   n := 0; every k := key(m) do n +:= 1
+   write("headers ", n > 3)
+   close(m)
+   # 404
+   m := open("http://127.0.0.1:18080/missing", "m")
+   write("missing ", m["Status-Code"])
+   close(m)
+   # HEAD only
+   m := open("http://127.0.0.1:18080/hello.txt", "ms")
+   write("head ", m["Status-Code"], " body:", image(read(m)) | "none")
+   close(m)
+   # POST with a header
+   m := open("http://127.0.0.1:18080/form", "m", "X-Test: yes")
+   writes(m, "a=1&b=2")
+   while write(read(m))
+   close(m)
+   # HTTPS, self-signed: verification fails, "m-" skips it
+   write(image(open("https://localhost:18443/hello.txt", "m")) | "https verify fails")
+   m := open("https://localhost:18443/hello.txt", "m-") | stop("https open failed")
+   write("https ", m["Status-Code"], " ", read(m))
+   close(m)
+   write(reads(open("http://127.0.0.1:18080/hello.txt", "m"), 100))
+   # SMTP
+   m := open("mailto:someone@example.com", "m", "Subject: test") | stop("smtp open failed")
+   write(m, "hello")
+   write(m, ".leading dot")
+   write("smtp close ", image(close(m)))
+   # POP
+   m := open("pop://joe:secret@127.0.0.1:18110", "m") | stop("pop open failed")
+   write("messages ", *m)
+   write(m[2])
+   every write("--", !m)
+   delete(m, 1)
+   write("after delete ", *m, " pop:", pop(m) ? tab(find("\n")))
+   close(m)
+end

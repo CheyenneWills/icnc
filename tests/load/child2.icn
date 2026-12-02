@@ -1,0 +1,14 @@
+# loaded by mon2.icn (tests/load.sh)
+global G
+procedure main(args)
+   local L, x
+   G := args[1]
+   L := []
+   every x := gen(3) do put(L, x)
+   every 1 to 2000 do put(L, repl("x", 10))
+   write("child: ", *L, " ", G)
+   return L
+end
+procedure gen(n)
+   suspend 1 to n
+end

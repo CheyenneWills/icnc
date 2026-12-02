@@ -1,0 +1,14 @@
+# -U
+# Unicon's array(n, x): a list of n copies of a number
+procedure main()
+   local a, b
+   a := array(3, 0.5)
+   write(type(a), " ", *a, " ", a[2])
+   a[3] := "x"; write(image(a[3]), " ", type(a))
+   b := array(4, 3); write(b[1] + b[4])
+   put(b, 9); write(*b, " ", b[5])
+   every writes(!b, " "); write()
+   write(*array(0, 1), " ", *array(2), " ", array(2)[1])
+   b := array(2, 1); b[1] := 2.5; write(b[1], " ", b[2])
+   write(*sort(array(3, 2)), " ", copy(a)[1])
+end

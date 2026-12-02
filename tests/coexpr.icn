@@ -1,0 +1,34 @@
+global p, q
+procedure gen(n)
+   suspend 1 to n
+end
+procedure consumer(c)
+   while v := @c do writes(v, " ")
+   write()
+end
+procedure main()
+   c := create gen(3)
+   write(@c, @c, @c)
+   write(image(@c) | "exhausted")
+   d := ^c
+   write(@d)
+   consumer(create (1 to 5) * 2)
+   e := create !"abc"
+   while writes(@e); write()
+   write(*e)
+   # transmission
+   t := create { x := @&source; repeat { write("got ", x); x := @&source } }
+   @t
+   "a" @ t
+   "b" @ t
+   # producer/consumer pairs
+   p := create every i := 1 to 3 do i @ q
+   q := create while v := @p do write("q received ", v)
+   @q
+   l := 1
+   f := create (l +:= 1)
+   write(@f, " ", l)
+   z := create 1 | 2
+   every 1 to 3 do write(@z | "z done")
+   write(image(c), " ", type(c))
+end

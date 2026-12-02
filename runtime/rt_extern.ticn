@@ -1,0 +1,357 @@
+#
+# rt_extern.ticn -- loadfunc() and external values, with Icon's icall.h
+# calling convention, in typed Icon (see compiler/sysgen.icn):
+#
+#    int func(int argc, descriptor argv[])
+#
+# returns -1 to fail, 0 to succeed (result in argv[0]), or an error
+# number (offending value in argv[0]).  Descriptors cross the boundary in
+# Icon's format: icnc's unboxed reals and GMP large integers become
+# Icon's real and bignum blocks on the way in, and back on the way out.
+# The runtime exports the helpers icall.h declares (alcstr, alcreal,
+# alcfile, alcexternal, cnv_c_str, cnv_int, cnv_real, cnv_str, getdbl):
+# programs are linked with -rdynamic, so loaded libraries find them.
+#
+
+$include "rt_types.ticn"
+
+$define D_IconReal   16rB000000000000003    # Icon's boxed real
+$define ICONBIG_MARK 16r100                  # in the title of a bignum we boxed
+$define T_External   19
+$define D_External   16rB000000000000013
+$define D_File       16rB000000000000005
+$define PF_Extern    2
+$define P_Builtin    1
+$define RTLD_LAZY    1
+$define RTLD_GLOBAL  16r100
+
+record .RealBlock(title:word, rval:double)
+record .IconBig(title:word, blksize:word, msd:word, lsd:word, sign:int32, digits:[0]uint32)
+signature .ExtFn(int32, *Desc) : int32
+record .ExtFuncs(extlcmp:ExtFn, extlcopy:ExtFn, extlname:ExtFn, extlimage:ExtFn)
+record .External(title:word, size:word, id:word, funcs:*ExtFuncs, data:[0]word)
+record .Mpz(alloc:int32, size:int32, limbs:*uword)
+
+external dlopen(*byte, int32) : *byte
+external dlsym(*byte, *byte) : *byte
+external dlerror() : *byte
+external strdup(*byte) : *byte
+external strcmp(*byte, *byte) : int32
+external free(*byte)
+external calloc(uword, uword) : *byte
+external fflush(*byte) : int32
+external fprintf(*byte, *byte, ...) : int32
+external snprintf(*byte, uword, *byte, ...) : int32
+external stdout : *byte
+external stderr : *byte
+external __gmpz_init(*Mpz)
+external __gmpz_clear(*Mpz)
+external __gmpz_neg(*Mpz, *Mpz)
+external __gmpz_sizeinbase(*Mpz, int32) : uword
+external __gmpz_export(*byte, *uword, int32, uword, int32, uword, *Mpz) : *byte
+external __gmpz_import(*Mpz, uword, int32, uword, int32, uword, *byte)
+external big_get(*Desc, *Mpz)
+external big_desc(*Mpz) : Desc
+external rt_fatal(*byte) : noreturn
+external rt_cname(*Desc) : *byte
+external rt_strbuf(word) : *byte
+external fileno(*byte) : int32
+external mkint(*Desc, word)
+external mkreal(*Desc, double)
+external mkptr(*Desc, uword, *byte)
+external mkstr(*Desc, *byte, word)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external dval(*Desc) : double
+external arg(int32, *Desc, word) : *Desc
+
+global extl_ser:word, fdefault:ExtFuncs, curfile:*byte, handle:*byte
+
+private to_icon, from_icon, callextfunc, ext_name, ext_image
+
+#---------------------------------------------------------------------------
+# Values across the boundary.
+#---------------------------------------------------------------------------
+
+# an icnc value as an Icon one, in place
+procedure .to_icon(d:*Desc)
+    local b:*RealBlock, z:Mpz, n:uword, ib:*IconBig, cnt:uword
+    if d.dw = D_Real then {
+        b := rt_alloc_atomic(sizeof(RealBlock))
+        b.title := T_Real
+        b.rval := dval(d)
+        mkptr(d, D_IconReal, b)
+    } else if d.dw = D_Lrgint then {
+        __gmpz_init(z)
+        big_get(d, z)
+        n := (__gmpz_sizeinbase(z, 2) + 31) / 32
+        ib := rt_alloc_atomic(sizeof(IconBig) + n * 4)
+        ib.title := ior(T_Lrgint, ICONBIG_MARK)     # converted back on return
+        ib.blksize := sizeof(IconBig) + n * 4
+        ib.msd := 0
+        ib.lsd := n - 1
+        ib.sign := 0
+        if z.size < 0 then ib.sign := 1
+        # the most significant digit first
+        __gmpz_export(ib.digits, addr(cnt), 1, 4, 0, 0, z)
+        __gmpz_clear(z)
+        mkptr(d, D_Lrgint, ib)
+    }
+end
+
+# an Icon value as an icnc one, in place
+procedure .from_icon(d:*Desc)
+    local b:*RealBlock, ib:*IconBig, z:Mpz, w:*word
+    if d.dw = D_IconReal then {
+        b := d.v
+        mkreal(d, b.rval)
+    } else if d.dw = D_Lrgint then {
+        w := d.v
+        if w[0] = ior(T_Lrgint, ICONBIG_MARK) then {
+            ib := d.v
+            __gmpz_init(z)
+            __gmpz_import(z, ib.lsd - ib.msd + 1, 1, 4, 0, 0, addr(ib.digits[ib.msd]))
+            if ib.sign ~= 0 then __gmpz_neg(z, z)
+            d[0] := big_desc(z)
+        }
+    }
+end
+
+# call an external function on icnc values
+procedure .call_ext(fn:ExtFn, res:*Desc, nargs:int32, args:*Desc) : int32
+    local av:*Desc, i:word, r:word
+    av := stack_alloc((nargs + 1) * sizeof(Desc))
+    av[0] := nulldesc
+    every i := 0 to nargs - 1 do {
+        av[1 + i] := args[i]
+        to_icon(av[1 + i])
+    }
+    r := fn(nargs, av)
+    if r = -1 then return S_Fail
+    from_icon(av[0])
+    if r > 0 then {
+        if av[0].dw = D_Null then rt_error(r, &null)
+        rt_error(r, av[0])
+    }
+    res[0] := av[0]
+    return S_Ret
+end
+
+procedure .rt_call_extern(p:*Proc, res:*Desc, nargs:int32, args:*Desc) : int32
+    local fn:ExtFn
+    fn := p.code
+    return call_ext(fn, res, nargs, args)
+end
+
+function .loadfunc
+    local file:*byte, fname:*byte, fn:*byte, u:*byte, p:*Proc, nm:*byte, n:word
+    file := rt_cname(arg(nargs, argv, 0))
+    fname := rt_cname(arg(nargs, argv, 1))
+    if /handle | /curfile | strcmp(file, curfile) ~= 0 then {
+        if \curfile then free(curfile)
+        curfile := strdup(file)
+        handle := dlopen(file, ior(RTLD_LAZY, RTLD_GLOBAL))
+    }
+    fn := &null
+    if \handle then {
+        fn := dlsym(handle, fname)
+        if /fn then {
+            # with an underscore, for some systems
+            n := strlen(fname)
+            u := stack_alloc(n + 2)
+            u[0] := 95
+            memcpy(u + 1, fname, n + 1)
+            fn := dlsym(handle, u)
+        }
+    }
+    if /handle | /fn then {
+        fflush(stdout)
+        fprintf(stderr, "\nloadfunc(\"%s\",\"%s\"): %s\n", file, fname, dlerror())
+        rt_error(216, &null)
+    }
+    p := calloc(1, sizeof(Proc))
+    p.title := T_Proc
+    p.kind := P_Builtin
+    p.nparam := -1
+    p.flags := PF_Extern
+    p.code := fn
+    nm := strdup(fname)
+    mkstr(p.name, nm, strlen(nm))
+    mkptr(res, D_Proc, p)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# External values.
+#---------------------------------------------------------------------------
+
+procedure .callextfunc(fn:ExtFn, a:*Desc, b:*Desc) : Desc
+    local st:[3]Desc, n:int32
+    st[0] := nulldesc
+    st[1] := a
+    n := 1
+    if \b then {
+        st[2] := b
+        n := 2
+    }
+    if fn(n, st) ~= 0 then rt_fatal("external value helper function did not succeed")
+    from_icon(st[0])
+    return st[0]
+end
+
+procedure .ext_name(argc:int32, argv:*Desc) : int32
+    local x:*External
+    x := argv[1].v
+    if \x.funcs.extlname then {
+        x.funcs.extlname(1, argv)
+        if isqual(argv[0]) = 0 then rt_fatal("extlname: not a string")
+    } else mkstr(argv[0], "external", 8)
+    return 0
+end
+
+procedure .ext_image(argc:int32, argv:*Desc) : int32
+    local x:*External, nwords:word, b:[64]byte, k:word, s:*byte, n0:word
+    x := argv[1].v
+    if \x.funcs.extlimage then {
+        x.funcs.extlimage(1, argv)
+        if isqual(argv[0]) = 0 then rt_fatal("extlimage: not a string")
+        return 0
+    }
+    ext_name(1, argv)
+    nwords := (x.size - sizeof(External)) / WordSize
+    k := snprintf(b, 64, "_%ld(%ld)", x.id, nwords)
+    n0 := argv[0].dw
+    s := rt_strbuf(n0 + k)
+    memcpy(s, argv[0].v, n0)
+    memcpy(s + n0, b, k)
+    mkstr(argv[0], s, n0 + k)
+    return 0
+end
+
+procedure .rt_ext_name(d:*Desc) : Desc
+    return callextfunc(ext_name, d, &null)
+end
+
+procedure .rt_ext_image(d:*Desc) : Desc
+    return callextfunc(ext_image, d, &null)
+end
+
+procedure .rt_ext_cmp(a:*Desc, b:*Desc) : word
+    local x:*External, y:*External, r:Desc, n1:Desc, n2:Desc, c:word
+    x := a.v
+    y := b.v
+    if x.funcs = y.funcs & \x.funcs.extlcmp then {
+        r := callextfunc(x.funcs.extlcmp, a, b)
+        if r.dw ~= D_Integer then rt_fatal("extlcmp: not an integer")
+        return r.v
+    }
+    n1 := rt_ext_name(a)
+    n2 := rt_ext_name(b)
+    c := lexcmp(n1, n2)
+    if c ~= 0 then return c
+    return x.id - y.id
+end
+
+procedure .rt_ext_copy(d:*Desc) : Desc
+    local x:*External, r:Desc
+    x := d.v
+    if /x.funcs.extlcopy then return d
+    r := callextfunc(x.funcs.extlcopy, d, &null)
+    if isqual(r) ~= 0 | dtype(r) ~= T_External then rt_fatal("extlcopy: not an external")
+    return r
+end
+
+#---------------------------------------------------------------------------
+# The helpers icall.h declares, for loaded libraries.
+#---------------------------------------------------------------------------
+
+procedure .alcstr(s:*byte, len:word) : *byte
+    local p:*byte
+    p := rt_strbuf(len)
+    if \s then memcpy(p, s, len)
+    return p
+end
+
+procedure .alcreal(v:double) : *RealBlock
+    local b:*RealBlock
+    b := rt_alloc_atomic(sizeof(RealBlock))
+    b.title := T_Real
+    b.rval := v
+    return b
+end
+
+procedure .alcfile(fp:*byte, stat:int32, name:*Desc) : *File
+    local f:*File
+    f := rt_alloc_block(sizeof(File))
+    f.title := T_File
+    f.fp := fp
+    f.name := name
+    f.status := stat
+    f.fd := -1
+    if \fp then f.fd := fileno(fp)
+    f.aux := &null
+    f.extra := nulldesc
+    return f
+end
+
+procedure .alcexternal(nbytes:word, f:*ExtFuncs, data:*byte) : *External
+    local datasize:word, x:*External
+    if nbytes < sizeof(External) then nbytes := sizeof(External)
+    datasize := nbytes - sizeof(External)
+    nbytes := iand(nbytes + WordSize - 1, icom(WordSize - 1))
+    x := rt_alloc_atomic(nbytes)
+    x.title := T_External
+    x.size := nbytes
+    extl_ser +:= 1
+    x.id := extl_ser
+    if \f then x.funcs := f else x.funcs := fdefault
+    if \data & datasize > 0 then memcpy(x.data, data, datasize)
+    return x
+end
+
+procedure .cnv_c_str(s:*Desc, d:*Desc) : int32
+    local v:Desc, t:Desc, c:*byte
+    v := s
+    from_icon(v)
+    if rt_cnv_str(v, t) = 0 then return 0
+    c := rt_strbuf(t.dw)
+    memcpy(c, t.v, t.dw)
+    c[t.dw] := 0
+    mkstr(d, c, t.dw)
+    return 1
+end
+
+procedure .cnv_int(s:*Desc, d:*Desc) : int32
+    local v:Desc, i:word
+    v := s
+    from_icon(v)
+    if rt_cnv_int(v, addr(i)) = 0 then return 0
+    mkint(d, i)
+    return 1
+end
+
+procedure .cnv_real(s:*Desc, d:*Desc) : int32
+    local v:Desc, r:double
+    v := s
+    from_icon(v)
+    if rt_cnv_real(v, addr(r)) = 0 then return 0
+    mkreal(d, r)
+    to_icon(d)
+    return 1
+end
+
+procedure .cnv_str(s:*Desc, d:*Desc) : int32
+    local v:Desc
+    v := s
+    from_icon(v)
+    return rt_cnv_str(v, d)
+end
+
+procedure .getdbl(d:*Desc) : double
+    local v:Desc, r:double
+    v := d
+    from_icon(v)
+    r := 0.0
+    rt_cnv_real(v, addr(r))
+    return r
+end

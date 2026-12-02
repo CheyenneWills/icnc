@@ -1,0 +1,23 @@
+# load(): generators, per-program globals and &output; mon2.std is Unicon's output
+$include "evdefs.icn"
+global G
+procedure main()
+   local T, codes, L, out
+   G := "parent's G"
+   out := open("child2.out", "w")
+   T := load("child2", ["arg"], , out) | stop("load failed")
+   &eventsource := T
+   codes := table(0)
+   while EvGet(cset(E_Pcall || E_Psusp || E_Presum || E_Pret || E_Pfail)) do
+      codes[ord(&eventcode)] +:= 1
+   every write(k := key(codes) , " ", codes[k]) \ 0
+   L := []
+   every put(L, (k := key(codes)) || ":" || codes[k])
+   every writes(!sort(L), " "); write()
+   write("G still ", G, "; child's ", variable("G", T))
+   close(out)
+   write(read(open("child2.out")))
+   T := load("child2", ["second"])
+   L := @T
+   write(type(L), " ", *L, " ", L[1], L[2], L[3])
+end

@@ -1,0 +1,45 @@
+global counter
+procedure tick()
+   static n
+   initial n := 100
+   n +:= 1
+   return n
+end
+procedure va(a, b[])
+   writes(a, ":")
+   every writes(" ", !b)
+   write()
+end
+procedure main(args)
+   write(*args)
+   write(tick(), " ", tick(), " ", tick())
+   va(1); va(1, 2, 3)
+   write("write"("string invocation"))
+   p := proc("write"); p("via proc")
+   write(proc("+", 2)(3, 4))
+   write(args(main), " ", args(va))
+   write(max ! [3, 9, 2])
+   counter := 5
+   incr(); incr(); write(counter)
+   x := y := 3; write(x, y)
+   a := 1; b := 2; a :=: b; write(a, b)
+   a <- 5; write(a)
+   every (a <- 7) & write(a) & &fail
+   write(a)
+   write(image(&null), " ", *&lcase, " ", &ucase[1:4])
+   write(image(main), " ", image(write), " ", image(&input))
+   (x := 1) | (x := 2); write(x)
+   L := [10, 20, 30]
+   every write(L[1 to 3])
+   write(r(4))
+   write(f2(1,2,3))
+end
+procedure incr()
+   counter +:= 1
+end
+procedure r(n)
+   return if n = 0 then 0 else n + r(n - 1)
+end
+procedure f2(x, y)
+   return x + y
+end

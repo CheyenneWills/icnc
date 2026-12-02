@@ -1,0 +1,56 @@
+# frame lifetimes: values returned from dead frames, abandoned generators,
+# co-expressions and re-entrant calls all interleaved with frame reuse
+record pair(a, b)
+procedure sub(s)
+   local t
+   t := s || "XYZ"
+   return t[2:5]                  # substring of a local
+end
+procedure elem(L)
+   return L[2]                    # variable into a list (not the frame)
+end
+procedure mk(x)
+   local y
+   y := x * 2
+   return pair(x, y)
+end
+procedure gen(n)
+   local i
+   every i := 1 to n do suspend i * 10
+end
+procedure walk(n)
+   if n = 0 then return 0
+   return n + walk(n - 1)
+end
+procedure even(n)
+   if n = 0 then return "even"
+   return odd(n - 1)
+end
+procedure odd(n)
+   if n = 0 then return "odd"
+   return even(n - 1)
+end
+procedure lev()
+   return &level
+end
+procedure main()
+   every i := 1 to 3 do writes(sub("ab" || i), " ")
+   write()
+   L := [1, 2, 3]
+   elem(L) := 99; write(L[2])
+   every p := mk(1 to 3) do writes(p.a, ":", p.b, " ")
+   write()
+   # abandon generators part way while new calls reuse frames
+   every x := gen(5) do { if x > 20 then break; writes(x, " ", walk(10), " ") }
+   write()
+   write(gen(10) \\ 1, " ", walk(100), " ", even(1001), " ", odd(10))
+   g := create gen(4)
+   h := create mk(5 to 7)
+   while v := @g do { q := @h | break; writes(v, "/", (\q).b | "-", " ") }
+   write()
+   every writes(walk(1 to 5), " "); write()
+   write(lev(), " ", lev(), " ", walk(50), " ", lev())
+   s := 0
+   every i := 1 to 20000 do s +:= mk(i).b
+   write(s)
+end

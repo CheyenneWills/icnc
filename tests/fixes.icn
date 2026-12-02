@@ -1,0 +1,156 @@
+procedure p2(a, b)
+   return a * 10 + b
+end
+
+procedure pvar(a[])
+   local s, x
+   s := 0
+   every x := !a do s +:= x
+   return s
+end
+
+procedure statictest()
+   static st
+   local v
+   initial st := 10
+   st +:= 1
+   v := variable("st") | stop("variable(st) failed")
+   v +:= 5
+   write(name(v), "=", v, " st=", st)
+end
+
+procedure kwgen_noleak()
+   local k
+   k := 0
+   every (&collections | &regions | &storage | &allocated | &features) do k +:= 1
+   return k
+end
+
+procedure bscan_next()
+   local i, res
+   res := ""
+   every i := 1 to 4 do {
+      "ab" ? {
+         if i % 2 = 0 then next
+         res ||:= move(1) || i
+         }
+      }
+   i := 0
+   while i < 4 do {
+      i +:= 1
+      if i = 1 then
+         "xy" ? { if i = 1 then next }
+      else if i = 2 then
+         "zw" ? { "uv" ? { next } }
+      else
+         "cd" ? { res ||:= move(1) || i }
+      }
+   i := 0
+   while i < 2 do {
+      i +:= 1
+      if i = 1 then "ef" ? next else "gh" ? next
+      }
+   return res
+end
+
+procedure main()
+   local f, t, s, l, big, lit, ce, ce2, v, w, lv, x, r, m
+
+   # 1. Varargs / apply invocation (rt_invoke fast path vs n = -1)
+   write("apply=", p2 ! [3, 4], " var=", pvar ! [1, 2, 3, 4], " dir=", pvar(1, 2, 3))
+
+   # 2. >512-digit integer literal & parse_num heap fallback
+   lit := 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+   big := integer(repl("9", 600)) + 1
+   write("biglit=", *(lit + 1), " bigstr=", *string(big), " eq=", (lit = big) & "ok" | "no")
+
+   # 3. GEN_KEYWORDS control-stack sizing
+   write("kwgen=", (kwgen_noleak() > 0) & "ok" | "no")
+
+   # 4. Same-string substring swap (:=: and <->)
+   s := "abcdef"
+   s[1:3] :=: s[4:6]
+   write("swap1=", s)
+   s := "abcdef"
+   (s[1:3] <-> s[4:6]) & &fail
+   write("rswap=", s)
+   s := "abcdef"
+   s[1:4] :=: s[3:6]
+   write("swapov=", s)
+
+   # 5. variable() & name() on statics, &progname, &error
+   statictest()
+   statictest()
+   write("pname_var=", name(variable("&progname")))
+   v := &progname
+   &progname := "custom_prog"
+   write("pname=", &progname)
+   &progname := v
+
+   variable("&error") := 1
+   f := open("/dev/null", "w")
+   if reads(f, 1) then write("reads bad")
+   else write("reads_err=", &errornumber)
+   close(f)
+
+   if exp(1000.0) then write("exp bad")
+   else write("exp_err=", &errornumber)
+
+   variable("&error") := 1
+   if "abcdef" ? (tab(4) & move(1) & (&subject := "ab") & &fail) then
+      write("tab bad")
+   else
+      write("tab_err=", &errornumber)
+   variable("&error") := 0
+
+   # 6. Empty string match / inline_match / == ""
+   "abc" ? {
+      if match("") = 1 & ="" == "" then write("emptymatch=ok")
+      }
+
+   # 7. next out of bscan
+   write("next=", bscan_next())
+
+   # 8. -0.0 hash / table consistency
+   t := table("miss")
+   t[-0.0] := "zero"
+   write("neg0=", t[0.0], "/", t[-0.0])
+
+   # 9. Large int *, [], !, base 0/1/-1 power, real(10^400), huge power error
+   big := 10^25
+   write("bigsize=", *big, " idx=", big[1], ":", big[-1])
+   if !big then write("bigbang=yes") else write("bigbang=no")
+   write("bigpow=", 1 ^ (10^100), ",", (-1) ^ (10^100 + 1), ",", 0 ^ (10^100))
+   variable("&error") := 1
+   if real(10^400) then write("bigreal bad") else write("bigreal_err=", &errornumber)
+   if 2 ^ (10^20) then write("hugepow bad") else write("hugepow_err=", &errornumber)
+   variable("&error") := 0
+
+   # 10. seq(INT64_MAX) \ 1 and sortf tie-breaking and sort invalid mode
+   write("seqmax=", seq(2^63 - 1) \ 1)
+   r := sortf([[1, "b"], [1, "a"], [1, "c"]], 1)
+   write("sortf=", r[1][2], r[2][2], r[3][2])
+
+   variable("&error") := 1
+   if sort([1, 2], 99) then write("sort bad")
+   else write("sort_err=", &errornumber)
+   variable("&error") := 0
+
+   # 11. Co-expression deref of list element var & local var
+   ce := create {
+      w := @&source
+      w := w + 1
+      w @ &source
+      }
+   l := [41]
+   @ce
+   x := l[1] @ ce
+   ce2 := create {
+      lv := 77
+      lv @ &source
+      }
+   write("co=", x, "/", @ce2)
+
+   # 12. >2^53 int precision & max/min
+   write("gt53=", max([2^53 + 1, 2^53 + 2, 2^100]), "/", min([2^53 + 1, 2^53 + 2, 2^100]))
+end

@@ -1,0 +1,41 @@
+procedure upfrom(i, j)
+   while i <= j do { suspend i; i +:= 1 }
+end
+procedure fib()
+   local a, b
+   a := 0; b := 1
+   repeat { suspend b; a :=: b; b +:= a }
+end
+procedure perms(s)
+   if *s <= 1 then return s
+   every i := 1 to *s do
+      suspend s[i] || perms(s[1:i] || s[i+1:0])
+end
+procedure tree(n)
+   if n = 0 then return "."
+   suspend "(" || tree(n - 1) || tree(0) || ")"
+   suspend "[" || tree(n - 1) || "]"
+end
+procedure evens(g)
+   suspend 2 * (1 to g) do writes("d ")
+end
+procedure gl(L)
+   suspend !L
+end
+procedure main()
+   every writes(upfrom(3, 6), " "); write()
+   every writes(fib() \ 10, " "); write()
+   every writes(perms("abc"), " "); write()
+   every writes(tree(2), " "); write()
+   every writes(evens(3), " "); write()
+   write(upfrom(1, 10) > 5)
+   every writes(upfrom(1, 3) + upfrom(10, 12), " "); write()
+   L := [1, 2, 3]
+   every gl(L) := 0
+   every writes(!L, " "); write()
+   every write(seq(5, 5) \ 3)
+   x := 0
+   every x := 1 to 4 do if x = 3 then break
+   write(x)
+   every i := upfrom(1, 100) do if i * i > 50 then { write(i); break }
+end

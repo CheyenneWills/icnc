@@ -1,0 +1,16 @@
+# -U
+# keyboard and mouse events, driven by xdotool (tests/graphics.sh)
+procedure main()
+   local w, e, n, line
+   w := open("evtest", "g", "size=200,100", "pos=0,0") | stop("no window")
+   write("ready"); flush(&output)
+   n := 0
+   while n < 9 do {
+      e := Event(w)
+      n +:= 1
+      write(image(e), " x=", &x, " y=", &y, " row=", &row, " col=", &col,
+            " shift=", if &shift then 1 else 0, " control=", if &control then 1 else 0)
+      }
+   line := read(w)
+   write("read ", image(line), " x=", WAttrib(w, "x"))
+end

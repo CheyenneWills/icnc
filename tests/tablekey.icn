@@ -1,0 +1,7 @@
+procedure main()
+   t := table()
+   t["a"] := 1
+   s := "abc"
+   write(t[s[1]], " ", t["a"])
+   k := "a"; write(t[k])
+end

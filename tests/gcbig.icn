@@ -1,0 +1,20 @@
+# large live heap (crosses the GC page-map growth boundary) plus heavy
+# short-lived allocation and deep recursion results
+procedure fib(n)
+   if n < 2 then return n
+   return fib(n - 1) + fib(n - 2)
+end
+procedure main()
+   L := []
+   every i := 1 to 2500000 do put(L, [i, string(i)])
+   n := 0
+   every n +:= (!L)[1]
+   write(*L, " ", n, " ", L[2000000][2])
+   T := table()
+   every i := 1 to 200000 do T[string(i)] := [i]
+   write(*T, " ", T["123456"][1])
+   s := ""
+   every s ||:= string(1 to 50000)
+   write(*s)
+   write(fib(27))
+end

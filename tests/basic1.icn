@@ -1,0 +1,9 @@
+procedure main()
+   every i := 1 to 3 do write(i, " ", fact(i))
+   s := "hello world"
+   s ? while tab(upto(&letters)) do write(tab(many(&letters)))
+end
+procedure fact(n)
+   if n <= 1 then return 1
+   return n * fact(n-1)
+end

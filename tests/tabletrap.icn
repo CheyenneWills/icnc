@@ -1,0 +1,39 @@
+# Table subscripts produce trapped variables (Icon's oref.r): the key is
+# looked up again when the variable is dereferenced or assigned.  icnc uses
+# a direct pointer only where nothing can change a table in between.
+procedure del(T, k)
+   delete(T, k)
+   return
+end
+
+procedure main()
+   T := table("Defaulted")
+   T[] := "Reassigned"
+   write(T[], " ", delete(T, &null) & T[])          # both dereferenced after delete
+   T[] := "Assigned"
+   T[] := (delete(T, &null) & "Reassigned")         # assignment re-inserts
+   write(T[])
+   T["a"] := 1
+   T["a"] := (del(T, "a") & 5)
+   write(T["a"], " ", *T)
+   T["b"] := 2
+   x := T["b"] || (del(T, "b") & "")           # deref after the call
+   write(x, " ", *T)
+   # direct fast paths: counts, increments, conditionals
+   C := table(0)
+   every s := !"abracadabra" do
+      if member(C, s) then C[s] +:= 1 else C[s] := 1
+   every k := key(C) do C[k] := C[k] * 10
+   L := sort(C)
+   every p := !L do writes(p[1], "=", p[2], " ")
+   write()
+   # a trapped variable that outlives an insertion of its key
+   U := table(0)
+   v := U["z"] := (U["z"] := 7) + 1
+   write(v, " ", U["z"])
+   # substring of a table element
+   S := table()
+   S[1] := "hello"
+   S[1][1] := "J"
+   write(S[1])
+end

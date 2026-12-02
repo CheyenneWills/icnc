@@ -1,0 +1,1426 @@
+#
+# rt_fn.ticn -- built-in functions, in typed Icon (see compiler/sysgen.icn):
+# types and conversion, string functions, string analysis and scanning,
+# structures, sorting, numeric functions.  I/O, the system interface and
+# the rest are in C (rt_func.c, rt_func2.c, rt_posix.c, ...).
+#
+# "function .name" defines the built-in name: its body sees res (the
+# result), nargs and argv (the dereferenced arguments) and site (for a
+# generator's state), and returns S_Ret, S_Fail or S_Susp.
+#
+
+$include "rt_types.ticn"
+
+$define INT_MIN -9223372036854775808
+$define INT_MAX 9223372036854775807
+$define P_Record 2
+$define T_Null 0
+$define T_External 19
+$define BIG_AND 0
+$define BIG_OR  1
+$define BIG_XOR 2
+
+external k_subject : Desc
+external k_cset : Cset
+external k_ucase : Cset
+external k_lcase : Cset
+external serial_list : word
+external rt_strbuf(word) : *byte
+external rt_strdup(*byte, word) : Desc
+external rt_image(*Desc) : Desc
+external rt_ext_name(*Desc) : Desc
+external rt_ext_copy(*Desc) : Desc
+external rt_builtin_lookup(*Desc) : *Proc
+external rt_opproc(*Desc, int32) : *Proc
+external rt_dbm_store(*File, *Desc, *Desc) : int32
+external rt_dbm_delete(*File, *Desc)
+external rt_dbm_member(*File, *Desc) : int32
+external rt_dbm_fetch(*File, *Desc, *Desc) : int32
+external rt_odbc_fetch(*File, int32, *Desc, *Desc) : int32
+external rt_dbm_gen(*Desc, *Desc, *File, int32) : int32
+external list_push(*List, *Desc)
+external list_get(*List, *Desc) : int32
+external list_pull(*List, *Desc) : int32
+external table_delete(*Table, *Desc) : int32
+external table_snapshot(*Table, *word) : **Telem
+external big_from_real(double) : Desc
+external big_abs(*Desc) : Desc
+external big_bitop(int32, *Desc, *Desc) : Desc
+external big_com(*Desc) : Desc
+external big_shift(*Desc, word) : Desc
+external get_int(*Desc) : word
+external fabs(double) : double
+external sqrt(double) : double
+external exp(double) : double
+external sin(double) : double
+external cos(double) : double
+external tan(double) : double
+external asin(double) : double
+external acos(double) : double
+external atan(double) : double
+external atan2(double, double) : double
+external log(double) : double
+external mkint(*Desc, word)
+external mkreal(*Desc, double)
+external mkptr(*Desc, uword, *byte)
+external isqual(*Desc) : int32
+external dtype(*Desc) : word
+external dval(*Desc) : double
+external gen_suspend(*Desc, *Gen) : int32
+external mkstr(*Desc, *byte, word)
+
+signature .CmpFn(*Desc, *Desc) : int32
+
+global sortfield:word                  # sortf's field
+
+inline arg, nullarg, csmember
+private getlist, getsettable, isdbm, cstr, optint, csadd
+
+#---------------------------------------------------------------------------
+# Arguments.
+#---------------------------------------------------------------------------
+
+# argument i (from 0), or &null
+procedure .arg(nargs:int32, argv:*Desc, i:word) : *Desc
+    if i < nargs then return argv[i]
+    return nulldesc
+end
+
+procedure .nullarg(nargs:int32, argv:*Desc, i:word) : int32
+    if i >= nargs | argv[i].dw = D_Null then return 1
+    return 0
+end
+
+procedure .optint(nargs:int32, argv:*Desc, i:word, def:word) : word
+    if nullarg(nargs, argv, i) ~= 0 then return def
+    return get_int(argv[i])
+end
+
+procedure .cstr(d:*Desc, s:*byte)
+    d[0] := rt_strdup(s, strlen(s))
+end
+
+procedure .csmember(c:*Cset, ch:word) : int32
+    return iand(shift_right(c.bits[shift_right(ch, 6)], iand(ch, 63)), 1)
+end
+
+procedure .csadd(c:*Cset, ch:word)
+    c.bits[shift_right(ch, 6)] := ior(c.bits[shift_right(ch, 6)], shift_left(1, iand(ch, 63)))
+end
+
+procedure .getlist(d:*Desc) : *List
+    if isqual(d) ~= 0 | dtype(d) ~= T_List then rt_error(108, d)
+    return d.v
+end
+
+procedure .getsettable(d:*Desc) : *Table
+    if isqual(d) ~= 0 | not (dtype(d) = (T_Set | T_Table)) then rt_error(122, d)
+    return d.v
+end
+
+procedure .ismsg(d:*Desc) : *File
+    local f:*File
+    if isqual(d) = 0 & dtype(d) = T_File & iand((f := d.v).status, Fs_Msg) ~= 0 then return f
+    return &null
+end
+
+procedure .isdbm(d:*Desc) : int32
+    local f:*File
+    if isqual(d) = 0 & dtype(d) = T_File & iand((f := d.v).status, Fs_Dbm) ~= 0 then return 1
+    return 0
+end
+
+#---------------------------------------------------------------------------
+# Types and conversion.
+#---------------------------------------------------------------------------
+
+function .type
+    local x:*Desc, t:word, r:*Record, ce:*CoExpr, fl:*File
+    x := arg(nargs, argv, 0)
+    if isqual(x) ~= 0 then {
+        cstr(res, "string")
+        return S_Ret
+    }
+    t := dtype(x)
+    if t = T_Null then cstr(res, "null")
+    else if t = (T_Integer | T_Lrgint) then cstr(res, "integer")
+    else if t = T_Real then cstr(res, "real")
+    else if t = T_Cset then cstr(res, "cset")
+    else if t = T_File then {
+        if iand((fl := x.v).status, 8r400) ~= 0 then cstr(res, "window") else cstr(res, "file")
+    } else if t = (T_Proc | T_Method) then cstr(res, "procedure")
+    else if t = T_External then res[0] := rt_ext_name(x)
+    else if t = T_List then cstr(res, "list")
+    else if t = T_Set then cstr(res, "set")
+    else if t = T_Table then cstr(res, "table")
+    else if t = T_Coexpr then {
+        if (ce := x.v).isthread ~= 0 then cstr(res, "thread") else cstr(res, "co-expression")
+    } else if t = 35 then cstr(res, "pattern")
+    else if t = T_Record then {
+        r := x.v
+        res[0] := r.rt.name
+    } else cstr(res, "unknown")
+    return S_Ret
+end
+
+function .image
+    res[0] := rt_image(arg(nargs, argv, 0))
+    return S_Ret
+end
+
+function .string
+    if rt_cnv_str(arg(nargs, argv, 0), res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .integer
+    local i:word, n:Desc, r:double
+    if rt_cnv_int(arg(nargs, argv, 0), addr(i)) ~= 0 then {
+        mkint(res, i)
+        return S_Ret
+    }
+    if cnv_num(arg(nargs, argv, 0), n) = 0 then return S_Fail
+    if n.dw = D_Lrgint then {
+        res[0] := n
+        return S_Ret
+    }
+    if n.dw = D_Real then {
+        r := dval(n)
+        if r - r = 0.0 then {                   # finite
+            res[0] := big_from_real(r)
+            return S_Ret
+        }
+    }
+    return S_Fail
+end
+
+function .real
+    local r:double
+    if rt_cnv_real(arg(nargs, argv, 0), addr(r)) = 0 then return S_Fail
+    mkreal(res, r)
+    return S_Ret
+end
+
+function .numeric
+    if cnv_num(arg(nargs, argv, 0), res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .cset
+    local c:*Cset
+    if cnv_cset(arg(nargs, argv, 0), addr(c)) = 0 then return S_Fail
+    mkptr(res, D_Cset, c)
+    return S_Ret
+end
+
+function .char
+    local i:word, p:*byte
+    i := get_int(arg(nargs, argv, 0))
+    if i < 0 | i > 255 then rt_error(205, arg(nargs, argv, 0))
+    p := rt_strbuf(1)
+    p[0] := i
+    mkstr(res, p, 1)
+    return S_Ret
+end
+
+function .ord
+    local s:Desc, p:*byte
+    s := get_str(arg(nargs, argv, 0))
+    if s.dw ~= 1 then rt_error(205, arg(nargs, argv, 0))
+    p := s.v
+    mkint(res, p[0])
+    return S_Ret
+end
+
+function .proc
+    local x:*Desc, s:Desc, kind:word, b:*Proc, i:word, nm:*byte, v:*Desc
+    x := arg(nargs, argv, 0)
+    if isqual(x) = 0 & dtype(x) = T_Proc then {
+        res[0] := x
+        return S_Ret
+    }
+    if rt_cnv_str(x, s) = 0 then return S_Fail
+    kind := optint(nargs, argv, 1, 1)
+    if kind = 0 then {
+        b := rt_builtin_lookup(s)
+        if /b then return S_Fail
+        mkptr(res, D_Proc, b)
+        return S_Ret
+    }
+    every i := 0 to icn_nglobals - 1 do {
+        nm := icn_globals[i].name
+        if strlen(nm) = s.dw & memcmp(nm, s.v, s.dw) = 0 then {
+            v := icn_globals[i].var
+            if isqual(v) = 0 & dtype(v) = T_Proc then {
+                res[0] := v
+                return S_Ret
+            }
+            return S_Fail
+        }
+    }
+    b := rt_builtin_lookup(s)
+    if /b then b := rt_opproc(s, kind)
+    if /b then return S_Fail
+    mkptr(res, D_Proc, b)
+    return S_Ret
+end
+
+function .args
+    local x:*Desc, p:*Proc
+    x := arg(nargs, argv, 0)
+    if isqual(x) ~= 0 | dtype(x) ~= T_Proc then rt_error(106, x)
+    p := x.v
+    if p.kind = P_Record then mkint(res, p.rec.nfields)
+    else mkint(res, p.nparam)
+    return S_Ret
+end
+
+function .serial
+    local x:*Desc, t:word, l:*List, tb:*Table, r:*Record, c:*CoExpr
+    x := arg(nargs, argv, 0)
+    if isqual(x) ~= 0 then return S_Fail
+    t := dtype(x)
+    if t = T_List then mkint(res, (l := x.v).id)
+    else if t = (T_Set | T_Table) then mkint(res, (tb := x.v).id)
+    else if t = T_Record then mkint(res, (r := x.v).id)
+    else if t = T_Coexpr then mkint(res, (c := x.v).id)
+    else return S_Fail
+    return S_Ret
+end
+
+function .copy
+    local x:*Desc, t:word, l:*List, n:*List, b:*Lelem, j:word, tb:*Table, nt:*Table, i:word
+    local e:*Telem, r:*Record, nr:*Record, sz:uword
+    x := arg(nargs, argv, 0)
+    if isqual(x) ~= 0 then {
+        res[0] := x
+        return S_Ret
+    }
+    t := dtype(x)
+    if t = T_External then res[0] := rt_ext_copy(x)
+    else if t = T_List then {
+        l := x.v
+        n := list_new(0, &null)
+        b := l.head
+        while \b do {
+            every j := 0 to b.nused - 1 do list_put(n, b.slots[(b.first + j) % b.nslots])
+            b := b.nxt
+        }
+        mkptr(res, D_List, n)
+    } else if t = (T_Set | T_Table) then {
+        tb := x.v
+        nt := table_new(tb.title, tb.def)
+        every i := 0 to tb.nbuckets - 1 do {
+            e := tb.buckets[i]
+            while \e do {
+                table_insert(nt, e.key, e.val)
+                e := e.chain
+            }
+        }
+        if tb.title = T_Set then mkptr(res, D_Set, nt) else mkptr(res, D_Table, nt)
+    } else if t = T_Record then {
+        r := x.v
+        sz := sizeof(Record) + r.rt.nfields * sizeof(Desc)
+        nr := rt_alloc_block(sz)
+        memcpy(nr, r, sz)
+        nr.id := r.rt.serial +:= 1
+        mkptr(res, D_Record, nr)
+    } else res[0] := x
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# String functions.
+#---------------------------------------------------------------------------
+
+function .repl
+    local s:Desc, n:word, slen:word, len:word, p:*byte, i:word
+    s := get_str(arg(nargs, argv, 0))
+    n := get_int(arg(nargs, argv, 1))
+    if n < 0 then rt_error(205, arg(nargs, argv, 1))
+    slen := s.dw
+    if slen = 0 | n = 0 then {
+        mkstr(res, &null, 0)
+        return S_Ret
+    }
+    if n > INT_MAX / slen then rt_error(306, arg(nargs, argv, 1))
+    len := slen * n
+    p := rt_strbuf(len)
+    every i := 0 to n - 1 do memcpy(p + i * slen, s.v, slen)
+    mkstr(res, p, len)
+    return S_Ret
+end
+
+function .reverse
+    local s:Desc, n:word, p:*byte, q:*byte, i:word
+    s := get_str(arg(nargs, argv, 0))
+    n := s.dw
+    p := rt_strbuf(n)
+    q := s.v
+    every i := 0 to n - 1 do p[i] := q[n - 1 - i]
+    mkstr(res, p, n)
+    return S_Ret
+end
+
+# left (0), right (1), center (2): from the Icon runtime (fstr.r)
+procedure .justify(res:*Desc, nargs:int32, argv:*Desc, how:word) : int32
+    local s1:Desc, n:word, s2:Desc, len1:word, slen:word, s3:*byte, s:*byte, st:*byte
+    local sbuf:*byte, p1:*byte, hcnt:word
+    s1 := get_str(arg(nargs, argv, 0))
+    n := optint(nargs, argv, 1, 1)
+    if n < 0 then rt_error(205, arg(nargs, argv, 1))
+    if nullarg(nargs, argv, 2) ~= 0 then mkstr(s2, " ", 1)
+    else s2 := get_str(argv[2])
+    if s2.dw = 0 then mkstr(s2, " ", 1)
+    len1 := s1.dw
+    slen := s2.dw
+    s3 := s2.v
+    p1 := s1.v
+    if n <= len1 then {
+        if how = 0 then mkstr(res, p1, n)
+        else if how = 1 then mkstr(res, p1 + len1 - n, n)
+        else mkstr(res, p1 + shift_right(len1 - n + 1, 1), n)
+        return S_Ret
+    }
+    sbuf := rt_strbuf(n)
+    if how = 0 then {
+        s := sbuf + n
+        while s > sbuf do {
+            st := s3 + slen
+            while st > s3 & s > sbuf do {
+                s -:= 1
+                st -:= 1
+                s[0] := st[0]
+            }
+        }
+        if len1 > 0 then memcpy(sbuf, p1, len1)
+    } else if how = 1 then {
+        s := sbuf
+        while s < sbuf + n do {
+            st := s3
+            while st < s3 + slen & s < sbuf + n do {
+                s[0] := st[0]
+                s +:= 1
+                st +:= 1
+            }
+        }
+        if len1 > 0 then memcpy(sbuf + n - len1, p1, len1)
+    } else {
+        hcnt := n / 2
+        s := sbuf + n
+        while s > sbuf + hcnt do {
+            st := s3 + slen
+            while st > s3 & s > sbuf + hcnt do {
+                s -:= 1
+                st -:= 1
+                s[0] := st[0]
+            }
+        }
+        s := sbuf
+        while s < sbuf + hcnt do {
+            st := s3
+            while st < s3 + slen & s < sbuf + hcnt do {
+                s[0] := st[0]
+                s +:= 1
+                st +:= 1
+            }
+        }
+        s := sbuf + hcnt - len1 / 2 - iand(iand(icom(n), len1), 1)
+        if len1 > 0 then memcpy(s, p1, len1)
+    }
+    mkstr(res, sbuf, n)
+    return S_Ret
+end
+
+function .left
+    return justify(res, nargs, argv, 0)
+end
+
+function .right
+    return justify(res, nargs, argv, 1)
+end
+
+function .center
+    return justify(res, nargs, argv, 2)
+end
+
+function .trim
+    local s:Desc, c:*Cset, ends:word, p:*byte, n:word
+    s := get_str(arg(nargs, argv, 0))
+    if nullarg(nargs, argv, 1) ~= 0 then {
+        c := cset_new()
+        csadd(c, 32)
+    } else c := get_cset(argv[1])
+    # Unicon's third argument: -1 (the default) trailing, 1 leading, 0 both
+    ends := -1
+    # [dialect] trim(): Unicon's third argument
+    if icn_compat ~= 0 then ends := optint(nargs, argv, 2, -1)
+    p := s.v
+    n := s.dw
+    if ends > -1 then
+        while n > 0 & csmember(c, p[0]) ~= 0 do {
+            p +:= 1
+            n -:= 1
+        }
+    if ends < 1 then
+        while n > 0 & csmember(c, p[n - 1]) ~= 0 do n -:= 1
+    mkstr(res, p, n)
+    return S_Ret
+end
+
+function .map
+    local s:Desc, a:Desc, b:Desc, t:Desc, tab:[256]byte, i:word, n:word, p:*byte
+    local q:*byte, pa:*byte, pb:*byte
+    s := get_str(arg(nargs, argv, 0))
+    if nullarg(nargs, argv, 1) ~= 0 then {
+        mkptr(t, D_Cset, k_ucase)
+        rt_cnv_str(t, a)
+    } else a := get_str(argv[1])
+    if nullarg(nargs, argv, 2) ~= 0 then {
+        mkptr(t, D_Cset, k_lcase)
+        rt_cnv_str(t, b)
+    } else b := get_str(argv[2])
+    if a.dw ~= b.dw then rt_error(208, &null)
+    every i := 0 to 255 do tab[i] := i
+    pa := a.v
+    pb := b.v
+    every i := 0 to a.dw - 1 do tab[pa[i]] := pb[i]
+    n := s.dw
+    p := rt_strbuf(n)
+    q := s.v
+    every i := 0 to n - 1 do p[i] := tab[q[i]]
+    mkstr(res, p, n)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# String analysis: f(..., s, i, j).  If s is omitted, s is &subject and i
+# defaults to &pos; otherwise i defaults to 1.  j defaults to 0.
+# Positions are returned 1-based in s.  ij[0], ij[1] get the positions.
+#---------------------------------------------------------------------------
+
+procedure .anal_args(nargs:int32, argv:*Desc, si:word, s:*Desc, ij:*word) : int32
+    local defi:word, a:word, b:word, t:word
+    if nullarg(nargs, argv, si) ~= 0 then {
+        s[0] := k_subject
+        defi := k_pos
+    } else {
+        s[0] := get_str(argv[si])
+        defi := 1
+    }
+    a := cvpos(optint(nargs, argv, si + 1, defi), s.dw)
+    b := cvpos(optint(nargs, argv, si + 2, 0), s.dw)
+    if a = 0 | b = 0 then return 0
+    if a > b then {
+        t := a
+        a := b
+        b := t
+    }
+    ij[0] := a
+    ij[1] := b
+    return 1
+end
+
+# d[0] the string sought, d[1] the subject; w[0] the next position, w[1] the end
+procedure .find_resume(res:*Desc, g:*Gen) : int32
+    local n:word, k:word, p:*byte
+    n := g.d[0].dw
+    p := g.d[1].v
+    k := g.w[0]
+    while k + n <= g.w[1] do {
+        if n = 0 | memcmp(p + k - 1, g.d[0].v, n) = 0 then {
+            g.w[0] := k + 1
+            mkint(res, k)
+            return S_Susp
+        }
+        k +:= 1
+    }
+    return S_Fail
+end
+
+procedure .gen_first(res:*Desc, site:*Desc, g:*Gen) : int32
+    if g.resume(res, g) = S_Susp then return gen_suspend(site, g)
+    return S_Fail
+end
+
+function .find
+    local s1:Desc, s:Desc, ij:[2]word, g:*Gen
+    s1 := get_str(arg(nargs, argv, 0))
+    if anal_args(nargs, argv, 1, s, ij) = 0 then return S_Fail
+    g := gen_new(find_resume)
+    g.d[0] := s1
+    g.d[1] := s
+    g.w[0] := ij[0]
+    g.w[1] := ij[1]
+    return gen_first(res, site, g)
+end
+
+procedure .upto_resume(res:*Desc, g:*Gen) : int32
+    local c:*Cset, p:*byte, k:word
+    c := g.p
+    p := g.d[0].v
+    k := g.w[0]
+    while k < g.w[1] do {
+        if csmember(c, p[k - 1]) ~= 0 then {
+            g.w[0] := k + 1
+            mkint(res, k)
+            return S_Susp
+        }
+        k +:= 1
+    }
+    return S_Fail
+end
+
+function .upto
+    local c:*Cset, s:Desc, ij:[2]word, g:*Gen
+    c := get_cset(arg(nargs, argv, 0))
+    if anal_args(nargs, argv, 1, s, ij) = 0 then return S_Fail
+    g := gen_new(upto_resume)
+    g.p := c
+    g.d[0] := s
+    g.w[0] := ij[0]
+    g.w[1] := ij[1]
+    return gen_first(res, site, g)
+end
+
+function .many
+    local c:*Cset, s:Desc, ij:[2]word, i:word, p:*byte
+    c := get_cset(arg(nargs, argv, 0))
+    if anal_args(nargs, argv, 1, s, ij) = 0 then return S_Fail
+    i := ij[0]
+    p := s.v
+    if i = ij[1] | csmember(c, p[i - 1]) = 0 then return S_Fail
+    while i < ij[1] & csmember(c, p[i - 1]) ~= 0 do i +:= 1
+    mkint(res, i)
+    return S_Ret
+end
+
+function .any
+    local c:*Cset, s:Desc, ij:[2]word, p:*byte
+    c := get_cset(arg(nargs, argv, 0))
+    if anal_args(nargs, argv, 1, s, ij) = 0 then return S_Fail
+    p := s.v
+    if ij[0] = ij[1] | csmember(c, p[ij[0] - 1]) = 0 then return S_Fail
+    mkint(res, ij[0] + 1)
+    return S_Ret
+end
+
+function .match
+    local s1:Desc, s:Desc, ij:[2]word, p:*byte
+    s1 := get_str(arg(nargs, argv, 0))
+    if anal_args(nargs, argv, 1, s, ij) = 0 then return S_Fail
+    if ij[1] - ij[0] < s1.dw then return S_Fail
+    p := s.v
+    if memcmp(p + ij[0] - 1, s1.v, s1.dw) ~= 0 then return S_Fail
+    mkint(res, ij[0] + s1.dw)
+    return S_Ret
+end
+
+# p: c1; d[2], d[3]: c2, c3; d[0]: the subject; w[0] the position, w[1]
+# the end, w[2] the nesting count, w[3] set after the first result
+procedure .bal_resume(res:*Desc, g:*Gen) : int32
+    local c1:*Cset, c2:*Cset, c3:*Cset, p:*byte, k:word, j:word, cnt:word, ch:word
+    c1 := g.p
+    c2 := g.d[2].v
+    c3 := g.d[3].v
+    p := g.d[0].v
+    k := g.w[0]
+    j := g.w[1]
+    cnt := g.w[2]
+    if g.w[3] ~= 0 then {                       # resumed: count the char at k-1
+        ch := p[k - 2]
+        if csmember(c2, ch) ~= 0 then cnt +:= 1
+        else if csmember(c3, ch) ~= 0 then {
+            cnt -:= 1
+            if cnt < 0 then return S_Fail
+        }
+    }
+    while k < j do {
+        ch := p[k - 1]
+        if cnt = 0 & csmember(c1, ch) ~= 0 then {
+            g.w[0] := k + 1
+            g.w[2] := cnt
+            g.w[3] := 1
+            mkint(res, k)
+            return S_Susp
+        }
+        if csmember(c2, ch) ~= 0 then cnt +:= 1
+        else if csmember(c3, ch) ~= 0 then {
+            cnt -:= 1
+            if cnt < 0 then return S_Fail
+        }
+        k +:= 1
+    }
+    return S_Fail
+end
+
+function .bal
+    local c1:*Cset, c2:*Cset, c3:*Cset, s:Desc, ij:[2]word, g:*Gen
+    if nullarg(nargs, argv, 0) ~= 0 then c1 := k_cset else c1 := get_cset(argv[0])
+    if nullarg(nargs, argv, 1) ~= 0 then {
+        c2 := cset_new()
+        csadd(c2, 40)
+    } else c2 := get_cset(argv[1])
+    if nullarg(nargs, argv, 2) ~= 0 then {
+        c3 := cset_new()
+        csadd(c3, 41)
+    } else c3 := get_cset(argv[2])
+    if anal_args(nargs, argv, 3, s, ij) = 0 then return S_Fail
+    g := gen_new(bal_resume)
+    g.p := c1
+    mkptr(g.d[2], D_Cset, c2)
+    mkptr(g.d[3], D_Cset, c3)
+    g.d[0] := s
+    g.w[0] := ij[0]
+    g.w[1] := ij[1]
+    g.w[2] := 0
+    g.w[3] := 0
+    return gen_first(res, site, g)
+end
+
+function .pos
+    local p:word
+    p := cvpos(get_int(arg(nargs, argv, 0)), k_subject.dw)
+    if p = 0 | p ~= k_pos then return S_Fail
+    mkint(res, p)
+    return S_Ret
+end
+
+procedure .rt_restore_pos(old:word)
+    if old > k_subject.dw + 1 then rt_error(205, &null)
+    k_pos := old
+end
+
+procedure .restorepos_resume(res:*Desc, g:*Gen) : int32
+    rt_restore_pos(g.w[0])
+    return S_Fail
+end
+
+# move &pos to p, producing the substring passed over (tab and move)
+procedure .scan_to(res:*Desc, site:*Desc, p:word) : int32
+    local old:word, a:word, b:word, g:*Gen, sp:*byte
+    old := k_pos
+    a := old
+    b := p
+    if p < old then {
+        a := p
+        b := old
+    }
+    sp := k_subject.v
+    mkstr(res, sp + a - 1, b - a)
+    k_pos := p
+    g := gen_new(restorepos_resume)
+    g.w[0] := old
+    return gen_suspend(site, g)
+end
+
+function .tab
+    local p:word
+    p := cvpos(get_int(arg(nargs, argv, 0)), k_subject.dw)
+    if p = 0 then return S_Fail
+    return scan_to(res, site, p)
+end
+
+function .move
+    local p:word
+    p := k_pos + get_int(arg(nargs, argv, 0))
+    if p < 1 | p > k_subject.dw + 1 then return S_Fail
+    return scan_to(res, site, p)
+end
+
+#---------------------------------------------------------------------------
+# Structures.
+#---------------------------------------------------------------------------
+
+function .list
+    local n:word
+    n := optint(nargs, argv, 0, 0)
+    if n < 0 then rt_error(205, arg(nargs, argv, 0))
+    mkptr(res, D_List, list_new(n, arg(nargs, argv, 1)))
+    return S_Ret
+end
+
+# Unicon: array(n, x): a list of n copies of number x (one, given only
+# x).  Unicon's arrays also turn an integer assigned to an element of a
+# real array into a real; here an array is an ordinary list.
+function .array
+    local n:word, x:*Desc
+    if nargs = 0 then rt_error(102, nulldesc)
+    x := argv[nargs - 1]
+    if not (x.dw = (D_Integer | D_Real | D_Lrgint)) then rt_error(102, x)
+    if nargs > 2 then rt_error(101, argv[1])       # no multi-dimensional arrays
+    n := 1
+    if nargs = 2 then n := get_int(argv[0])
+    if n < 0 then rt_error(205, argv[0])
+    mkptr(res, D_List, list_new(n, x))
+    return S_Ret
+end
+
+function .put
+    local l:*List, i:word
+    l := getlist(arg(nargs, argv, 0))
+    if nargs < 2 then list_put(l, nulldesc)
+    every i := 1 to nargs - 1 do list_put(l, argv[i])
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .push
+    local l:*List, i:word
+    l := getlist(arg(nargs, argv, 0))
+    if nargs < 2 then list_push(l, nulldesc)
+    every i := 1 to nargs - 1 do list_push(l, argv[i])
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .get
+    if list_get(getlist(arg(nargs, argv, 0)), res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .pop
+    if \ismsg(arg(nargs, argv, 0)) then return rt_msg_pop(argv[0].v, res)
+    if list_get(getlist(arg(nargs, argv, 0)), res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .pull
+    if list_pull(getlist(arg(nargs, argv, 0)), res) ~= 0 then return S_Ret
+    return S_Fail
+end
+
+function .table
+    local t:*Table, i:word
+    # Unicon: table(k1, v1, ..., kn, vn, default)
+    if nargs > 1 then {
+        if nargs % 2 ~= 0 then t := table_new(T_Table, argv[nargs - 1])
+        else t := table_new(T_Table, nulldesc)
+        i := 0
+        while i + 1 < nargs do {
+            table_insert(t, argv[i], argv[i + 1])
+            i +:= 2
+        }
+        mkptr(res, D_Table, t)
+        return S_Ret
+    }
+    mkptr(res, D_Table, table_new(T_Table, arg(nargs, argv, 0)))
+    return S_Ret
+end
+
+function .set
+    local t:*Table, i:word, a:*Desc, l:*List, b:*Lelem, j:word
+    t := table_new(T_Set, &null)
+    every i := 0 to nargs - 1 do {
+        a := argv[i]
+        if isqual(a) = 0 & dtype(a) = T_List then {
+            l := a.v
+            b := l.head
+            while \b do {
+                every j := 0 to b.nused - 1 do table_insert(t, b.slots[(b.first + j) % b.nslots], nulldesc)
+                b := b.nxt
+            }
+        } else if a.dw ~= D_Null | nargs > 1 then table_insert(t, a, nulldesc)
+    }
+    mkptr(res, D_Set, t)
+    return S_Ret
+end
+
+function .insert
+    local l:*List, a:word, k:word, size:word, i:word, j:word, d:Desc, t:*Table
+    if isqual(arg(nargs, argv, 0)) = 0 & dtype(arg(nargs, argv, 0)) = T_List then {
+        # Unicon: insert(L, i1, x1, i2, x2, ...) inserts by rotating the list
+        l := argv[0].v
+        a := 1
+        while a < nargs | a = 1 do {
+            if rt_cnv_int(arg(nargs, argv, a), addr(k)) = 0 then rt_error(101, arg(nargs, argv, a))
+            size := l.size
+            i := cvpos(k, size)
+            if i = 0 | i > size + 1 then return S_Fail
+            every j := 1 to i - 1 do {
+                list_get(l, d)
+                list_put(l, d)
+            }
+            list_put(l, arg(nargs, argv, a + 1))
+            every j := i to size do {
+                list_get(l, d)
+                list_put(l, d)
+            }
+            a +:= 2
+        }
+        res[0] := argv[0]
+        return S_Ret
+    }
+    if isdbm(arg(nargs, argv, 0)) ~= 0 then {
+        if rt_dbm_store(argv[0].v, arg(nargs, argv, 1), arg(nargs, argv, 2)) ~= S_Ret then return S_Fail
+        res[0] := argv[0]
+        return S_Ret
+    }
+    t := getsettable(arg(nargs, argv, 0))
+    if t.title = T_Set then {
+        if nargs < 2 then table_insert(t, nulldesc, nulldesc)
+        i := 1
+        # [dialect] insert(): Unicon inserts every argument, Icon 9.5 one
+        while i < nargs & (icn_compat ~= 0 | i < 2) do {
+            table_insert(t, argv[i], nulldesc)
+            i +:= 1
+        }
+    } else table_insert(t, arg(nargs, argv, 1), arg(nargs, argv, 2))
+    res[0] := argv[0]
+    return S_Ret
+end
+
+function .delete
+    local x:*Desc, l:*List, k:word, id:word, n:*List, idx:word, b:*Lelem, j:word, i:word
+    local t:*Table
+    x := arg(nargs, argv, 0)
+    if isqual(x) = 0 & dtype(x) = T_List then {
+        l := x.v
+        k := get_int(arg(nargs, argv, 1))
+        if k <= 0 then k +:= l.size + 1
+        if k < 1 | k > l.size then return S_Fail
+        id := l.id
+        n := list_new(0, &null)
+        serial_list -:= 1
+        idx := 1
+        b := l.head
+        while \b do {
+            every j := 0 to b.nused - 1 do {
+                if idx ~= k then list_put(n, b.slots[(b.first + j) % b.nslots])
+                idx +:= 1
+            }
+            b := b.nxt
+        }
+        l[0] := n
+        l.id := id
+        res[0] := x
+        return S_Ret
+    }
+    if \ismsg(x) then {
+        every i := 1 to nargs - 1 do rt_msg_delete(x.v, argv[i])
+        res[0] := x
+        return S_Ret
+    }
+    if isdbm(x) ~= 0 then {
+        every i := 1 to nargs - 1 do rt_dbm_delete(x.v, argv[i])
+        res[0] := x
+        return S_Ret
+    }
+    t := getsettable(x)
+    if nargs < 2 then table_delete(t, nulldesc)
+    i := 1
+    # [dialect] delete(): Unicon deletes every argument, Icon 9.5 one
+    while i < nargs & (icn_compat ~= 0 | i < 2) do {
+        table_delete(t, argv[i])
+        i +:= 1
+    }
+    res[0] := x
+    return S_Ret
+end
+
+function .member
+    local c:*Cset, i:word, str:Desc, k:word, p:*byte, t:*Table, key:*Desc
+    # [dialect] member(c, s): Unicon only
+    if icn_compat ~= 0 & isqual(arg(nargs, argv, 0)) = 0 & dtype(arg(nargs, argv, 0)) = T_Cset then {
+        # Unicon: member(c, s, ...) succeeds if every character is in c
+        c := argv[0].v
+        every i := 1 to nargs - 1 do {
+            if rt_cnv_str(argv[i], str) = 0 then return S_Fail
+            p := str.v
+            every k := 0 to str.dw - 1 do
+                if csmember(c, p[k]) = 0 then return S_Fail
+        }
+        res[0] := argv[0]
+        return S_Ret
+    }
+    if isdbm(arg(nargs, argv, 0)) ~= 0 then {
+        i := 1
+        while i < nargs | i = 1 do {
+            if rt_dbm_member(argv[0].v, arg(nargs, argv, i)) ~= S_Ret then return S_Fail
+            res[0] := arg(nargs, argv, i)
+            i +:= 1
+        }
+        return S_Ret
+    }
+    t := getsettable(arg(nargs, argv, 0))
+    i := 1
+    while i < nargs | i = 1 do {
+        key := arg(nargs, argv, i)
+        if /table_lookup(t, key, hashdesc(key)) then return S_Fail
+        res[0] := key
+        i +:= 1
+    }
+    return S_Ret
+end
+
+# d[0] the table; p the snapshot of its elements; w[0] the next, w[1] the count
+procedure .key_resume(res:*Desc, g:*Gen) : int32
+    local a:**Telem, e:*Telem
+    a := g.p
+    while g.w[0] < g.w[1] do {
+        e := a[g.w[0]]
+        g.w[0] +:= 1
+        if e.title = T_Telem then {
+            res[0] := e.key
+            return S_Susp
+        }
+    }
+    return S_Fail
+end
+
+function .key
+    local t:*Table, g:*Gen
+    if isdbm(arg(nargs, argv, 0)) ~= 0 then return rt_dbm_gen(res, site, argv[0].v, 0)
+    if \ismsg(argv[0]) then return rt_list_gen(res, site, rt_msg_keys(argv[0].v))
+    t := getsettable(arg(nargs, argv, 0))
+    g := gen_new(key_resume)
+    mkptr(g.d[0], D_Table, t)
+    g.w[0] := 0
+    g.p := table_snapshot(t, addr(g.w[1]))
+    return gen_first(res, site, g)
+end
+
+function .fetch
+    local f:*File
+    if isqual(arg(nargs, argv, 0)) = 0 & dtype(argv[0]) = T_File &
+            iand((f := argv[0].v).status, 8r400000) ~= 0 then
+        return rt_odbc_fetch(f, nargs, argv, res)           # an SQL database
+    if isdbm(arg(nargs, argv, 0)) = 0 then rt_error(190, arg(nargs, argv, 0))
+    return rt_dbm_fetch(argv[0].v, arg(nargs, argv, 1), res)
+end
+
+# w[0] the next value, w[1] the step, w[2] set on overflow
+procedure .seq_resume(res:*Desc, g:*Gen) : int32
+    if g.w[2] ~= 0 then rt_error(203, &null)
+    mkint(res, g.w[0])
+    (g.w[0] := checked_add(g.w[0], g.w[1])) | (g.w[2] := 1)
+    return S_Susp
+end
+
+function .seq
+    local i:word, j:word, g:*Gen
+    i := optint(nargs, argv, 0, 1)
+    j := optint(nargs, argv, 1, 1)
+    if j = 0 then rt_error(211, arg(nargs, argv, 1))
+    g := gen_new(seq_resume)
+    g.w[0] := i
+    g.w[1] := j
+    g.w[2] := 0
+    seq_resume(res, g)
+    return gen_suspend(site, g)
+end
+
+#---------------------------------------------------------------------------
+# Sorting.
+#---------------------------------------------------------------------------
+
+procedure .cmp_desc(a:*Desc, b:*Desc) : int32
+    return anycmp(a, b)
+end
+
+# [key, value] pairs compared by key or by value
+procedure .cmp_pair_key(a:*Desc, b:*Desc) : int32
+    return anycmp(list_elem(a.v, 1), list_elem(b.v, 1))
+end
+
+procedure .cmp_pair_val(a:*Desc, b:*Desc) : int32
+    return anycmp(list_elem(a.v, 2), list_elem(b.v, 2))
+end
+
+# the sortf field of a record or list, or null if it has none (Icon's nth)
+procedure .fieldof(d:*Desc) : *Desc
+    local r:*Record, l:*List, k:word
+    if isqual(d) ~= 0 then return &null
+    if dtype(d) = T_Record then {
+        r := d.v
+        if sortfield > 0 then k := sortfield else k := r.rt.nfields + sortfield + 1
+        if k >= 1 & k <= r.rt.nfields then return r.fields[k - 1]
+    } else if dtype(d) = T_List then {
+        l := d.v
+        if sortfield > 0 then k := sortfield else k := l.size + sortfield + 1
+        if k >= 1 & k <= l.size then return list_elem(l, k)
+    }
+    return &null
+end
+
+# Icon's nthcmp: fields are compared only between two records or two
+# lists; a missing field sorts first; otherwise compare the values
+procedure .cmp_field(x:*Desc, y:*Desc) : int32
+    local ex:*Desc, ey:*Desc, c:word
+    if isqual(x) = 0 & isqual(y) = 0 & dtype(x) = dtype(y) & dtype(x) = (T_Record | T_List) then {
+        ex := fieldof(x)
+        ey := fieldof(y)
+        if /ex then {
+            if \ey then return -1
+        } else if /ey then return 1
+        else {
+            c := anycmp(ex, ey)
+            if c ~= 0 then return c
+        }
+    }
+    return anycmp(x, y)
+end
+
+# the elements of a list, set or record, in a new array; n[0] the count
+procedure .collect_elems(x:*Desc, n:*word) : *Desc
+    local a:*Desc, l:*List, b:*Lelem, j:word, k:word, t:*Table, i:word, e:*Telem, r:*Record
+    if isqual(x) ~= 0 then rt_error(115, x)
+    if dtype(x) = T_List then {
+        l := x.v
+        a := rt_alloc_descs((l.size + 1) * sizeof(Desc))
+        k := 0
+        b := l.head
+        while \b do {
+            every j := 0 to b.nused - 1 do {
+                a[k] := b.slots[(b.first + j) % b.nslots]
+                k +:= 1
+            }
+            b := b.nxt
+        }
+        n[0] := l.size
+        return a
+    }
+    if dtype(x) = T_Set then {
+        t := x.v
+        a := rt_alloc_descs((t.size + 1) * sizeof(Desc))
+        k := 0
+        every i := 0 to t.nbuckets - 1 do {
+            e := t.buckets[i]
+            while \e do {
+                a[k] := e.key
+                k +:= 1
+                e := e.chain
+            }
+        }
+        n[0] := k
+        return a
+    }
+    if dtype(x) = T_Record then {
+        r := x.v
+        a := rt_alloc_descs((r.rt.nfields + 1) * sizeof(Desc))
+        every i := 0 to r.rt.nfields - 1 do a[i] := r.fields[i]
+        n[0] := r.rt.nfields
+        return a
+    }
+    rt_error(115, x)
+end
+
+# a stable merge sort, so equal keys keep their order
+procedure .msort(a:*Desc, n:word, cmp:CmpFn)
+    local tmp:*Desc, w:word, lo:word, mid:word, hi:word, i:word, j:word, k:word
+    if n < 2 then return
+    tmp := rt_alloc_descs(n * sizeof(Desc))
+    w := 1
+    while w < n do {
+        lo := 0
+        while lo < n do {
+            mid := lo + w
+            if mid > n then mid := n
+            hi := lo + 2 * w
+            if hi > n then hi := n
+            i := lo
+            j := mid
+            k := lo
+            while i < mid & j < hi do {
+                if cmp(a[j], a[i]) < 0 then {
+                    tmp[k] := a[j]
+                    j +:= 1
+                } else {
+                    tmp[k] := a[i]
+                    i +:= 1
+                }
+                k +:= 1
+            }
+            while i < mid do {
+                tmp[k] := a[i]
+                i +:= 1
+                k +:= 1
+            }
+            while j < hi do {
+                tmp[k] := a[j]
+                j +:= 1
+                k +:= 1
+            }
+            memcpy(a[lo], tmp[lo], (hi - lo) * sizeof(Desc))
+            lo +:= 2 * w
+        }
+        w *:= 2
+    }
+end
+
+function .sort
+    local x:*Desc, mode:word, out:*List, t:*Table, a:*Desc, k:word, i:word, e:*Telem
+    local p:*List, n:word
+    x := arg(nargs, argv, 0)
+    mode := optint(nargs, argv, 1, 1)
+    if isqual(x) = 0 & dtype(x) = T_Table then {
+        if mode < 1 | mode > 4 then rt_error(205, arg(nargs, argv, 1))
+        out := list_new(0, &null)
+        t := x.v
+        a := rt_alloc_descs((t.size + 1) * sizeof(Desc))
+        k := 0
+        every i := 0 to t.nbuckets - 1 do {
+            e := t.buckets[i]
+            while \e do {
+                p := list_new(0, &null)
+                if mode = (3 | 4) then serial_list -:= 1
+                list_put(p, e.key)
+                list_put(p, e.val)
+                mkptr(a[k], D_List, p)
+                k +:= 1
+                e := e.chain
+            }
+        }
+        if mode = (2 | 4) then msort(a, k, cmp_pair_val) else msort(a, k, cmp_pair_key)
+        every i := 0 to k - 1 do {
+            if mode = (3 | 4) then {
+                p := a[i].v
+                list_put(out, list_elem(p, 1))
+                list_put(out, list_elem(p, 2))
+            } else list_put(out, a[i])
+        }
+        mkptr(res, D_List, out)
+        return S_Ret
+    }
+    a := collect_elems(x, addr(n))          # checks x before a list is made
+    out := list_new(0, &null)
+    msort(a, n, cmp_desc)
+    every i := 0 to n - 1 do list_put(out, a[i])
+    mkptr(res, D_List, out)
+    return S_Ret
+end
+
+function .sortf
+    local a:*Desc, n:word, out:*List, i:word
+    a := collect_elems(arg(nargs, argv, 0), addr(n))
+    sortfield := optint(nargs, argv, 1, 1)
+    if sortfield = 0 then rt_error(205, arg(nargs, argv, 1))
+    msort(a, n, cmp_field)
+    out := list_new(0, &null)
+    every i := 0 to n - 1 do list_put(out, a[i])
+    mkptr(res, D_List, out)
+    return S_Ret
+end
+
+#---------------------------------------------------------------------------
+# Numeric functions.
+#---------------------------------------------------------------------------
+
+function .abs
+    local n:Desc
+    if cnv_num(arg(nargs, argv, 0), n) = 0 then rt_error(102, arg(nargs, argv, 0))
+    if n.dw = D_Integer & n.v ~= INT_MIN then {
+        if n.v < 0 then mkint(res, -n.v) else mkint(res, n.v)
+    } else if n.dw = (D_Integer | D_Lrgint) then res[0] := big_abs(n)
+    else mkreal(res, fabs(dval(n)))
+    return S_Ret
+end
+
+procedure .num_cmp_desc(a:*Desc, b:*Desc) : int32
+    local x:double, y:double
+    if a.dw = D_Integer & b.dw = D_Integer then {
+        if a.v < b.v then return -1
+        if a.v > b.v then return 1
+        return 0
+    }
+    if a.dw = (D_Integer | D_Lrgint) & b.dw = (D_Integer | D_Lrgint) then return big_cmp(a, b)
+    x := dval(a)
+    y := dval(b)
+    if x < y then return -1
+    if x > y then return 1
+    return 0
+end
+
+# is c the right sign for the comparison wanted?
+procedure .better(c:word, wantmax:word) : int32
+    if wantmax ~= 0 then { if c > 0 then return 1 }
+    else if c < 0 then return 1
+    return 0
+end
+
+procedure .minmax(res:*Desc, nargs:int32, argv:*Desc, wantmax:word) : int32
+    local best:Desc, l:*List, first:word, b:*Lelem, j:word, e:*Desc, i:word, n:Desc
+    # [dialect] min()/max(): Unicon compares any values
+    if icn_compat ~= 0 then {
+        # Unicon: generic comparison (anycmp); a single list is searched
+        if nargs = 0 then return S_Fail
+        best := argv[0]
+        if nargs = 1 & isqual(best) = 0 & dtype(best) = T_List then {
+            l := best.v
+            if l.size = 0 then return S_Fail
+            best := nulldesc
+            first := 1
+            b := l.head
+            while \b do {
+                every j := 0 to b.nused - 1 do {
+                    e := b.slots[(b.first + j) % b.nslots]
+                    if first ~= 0 | better(anycmp(e, best), wantmax) ~= 0 then {
+                        best := e
+                        first := 0
+                    }
+                }
+                b := b.nxt
+            }
+        } else
+            every i := 1 to nargs - 1 do
+                if better(anycmp(argv[i], best), wantmax) ~= 0 then best := argv[i]
+        res[0] := best
+        return S_Ret
+    }
+    if nargs = 0 then rt_error(102, nulldesc)
+    if cnv_num(argv[0], best) = 0 then rt_error(102, argv[0])
+    every i := 1 to nargs - 1 do {
+        if cnv_num(argv[i], n) = 0 then rt_error(102, argv[i])
+        if better(num_cmp_desc(n, best), wantmax) ~= 0 then best := n
+    }
+    res[0] := best
+    return S_Ret
+end
+
+function .max
+    return minmax(res, nargs, argv, 1)
+end
+
+function .min
+    return minmax(res, nargs, argv, 0)
+end
+
+procedure .getreal(d:*Desc) : double
+    local r:double
+    if rt_cnv_real(d, addr(r)) = 0 then rt_error(102, d)
+    return r
+end
+
+# a math function's result: NaN is error 205, an infinity 204
+procedure .mathres(res:*Desc, r:double, x:*Desc) : int32
+    if r ~= r then rt_error(205, x)
+    if r - r ~= 0.0 then rt_error(204, x)
+    mkreal(res, r)
+    return S_Ret
+end
+
+function .sqrt
+    return mathres(res, sqrt(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .exp
+    return mathres(res, exp(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .sin
+    return mathres(res, sin(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .cos
+    return mathres(res, cos(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .tan
+    return mathres(res, tan(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .asin
+    return mathres(res, asin(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .acos
+    return mathres(res, acos(getreal(arg(nargs, argv, 0))), arg(nargs, argv, 0))
+end
+
+function .dtor
+    return mathres(res, getreal(arg(nargs, argv, 0)) * 3.14159265358979323846 / 180.0,
+                   arg(nargs, argv, 0))
+end
+
+function .rtod
+    return mathres(res, getreal(arg(nargs, argv, 0)) * 180.0 / 3.14159265358979323846,
+                   arg(nargs, argv, 0))
+end
+
+function .atan
+    local y:double
+    y := getreal(arg(nargs, argv, 0))
+    if nullarg(nargs, argv, 1) ~= 0 then mkreal(res, atan(y))
+    else mkreal(res, atan2(y, getreal(argv[1])))
+    return S_Ret
+end
+
+function .log
+    local x:double, r:double, b:double
+    x := getreal(arg(nargs, argv, 0))
+    if x <= 0.0 then rt_error(205, arg(nargs, argv, 0))
+    r := log(x)
+    if nullarg(nargs, argv, 1) = 0 then {
+        b := getreal(argv[1])
+        if b <= 1.0 then rt_error(205, argv[1])
+        r /:= log(b)
+        if r - r ~= 0.0 then rt_error(204, arg(nargs, argv, 0))
+    }
+    mkreal(res, r)
+    return S_Ret
+end
+
+# an integer argument, large or small, into d
+procedure .getinteger(src:*Desc, d:*Desc)
+    local n:Desc, i:word
+    if cnv_num(src, n) ~= 0 & n.dw = D_Lrgint then {
+        d[0] := n
+        return
+    }
+    if rt_cnv_int(src, addr(i)) = 0 then rt_error(101, src)
+    mkint(d, i)
+end
+
+procedure .bitop(res:*Desc, nargs:int32, argv:*Desc, op:word) : int32
+    local a:Desc, b:Desc
+    getinteger(arg(nargs, argv, 0), a)
+    getinteger(arg(nargs, argv, 1), b)
+    if a.dw = D_Integer & b.dw = D_Integer then {
+        if op = BIG_AND then mkint(res, iand(a.v, b.v))
+        else if op = BIG_OR then mkint(res, ior(a.v, b.v))
+        else mkint(res, ixor(a.v, b.v))
+    } else res[0] := big_bitop(op, a, b)
+    return S_Ret
+end
+
+function .iand
+    return bitop(res, nargs, argv, BIG_AND)
+end
+
+function .ior
+    return bitop(res, nargs, argv, BIG_OR)
+end
+
+function .ixor
+    return bitop(res, nargs, argv, BIG_XOR)
+end
+
+function .icom
+    local a:Desc
+    getinteger(arg(nargs, argv, 0), a)
+    if a.dw = D_Integer then mkint(res, icom(a.v))
+    else res[0] := big_com(a)
+    return S_Ret
+end
+
+function .ishift
+    local x:Desc, n:word, v:word
+    getinteger(arg(nargs, argv, 0), x)
+    n := get_int(arg(nargs, argv, 1))
+    if x.dw = D_Integer & n < 0 then {
+        if n <= -64 then {
+            if x.v < 0 then mkint(res, -1) else mkint(res, 0)
+        } else mkint(res, shift_right_arith(x.v, -n))
+        return S_Ret
+    }
+    if x.dw = D_Integer & n < 63 then {
+        v := x.v
+        if v = 0 | (v > 0 & shift_right_arith(v, 62 - n) = 0) |
+            (v < 0 & shift_right_arith(icom(v), 62 - n) = 0) then {
+            mkint(res, shift_left(v, n))
+            return S_Ret
+        }
+    }
+    res[0] := big_shift(x, n)
+    return S_Ret
+end

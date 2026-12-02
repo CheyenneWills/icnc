@@ -1,0 +1,168 @@
+#
+# rt_types.ticn -- the runtime's data layouts and C interfaces for the
+# modules written in typed Icon (see compiler/sysgen.icn).  These must
+# agree with rt.h; rt_core.c checks the offsets that compiled code uses.
+#
+# Field names follow rt.h except where they are Icon reserved words
+# (next -> nxt, link -> chain).  Declarations are one line each.
+#
+
+$define T_List   8
+$define T_Set    10
+$define T_Lelem  32
+$define T_Telem  33
+$define WordSize 8
+
+record .Desc(dw:uword, v:word)
+record .Lelem(title:word, nxt:*Lelem, prev:*Lelem, nslots:word, first:word, nused:word, slots:[0]Desc)
+record .List(title:word, size:word, id:word, head:*Lelem, tail:*Lelem)
+record .Telem(title:word, chain:*Telem, hash:uword, key:Desc, val:Desc)
+record .Table(title:word, id:word, size:word, nbuckets:word, buckets:**Telem, def:Desc)
+
+external equiv(*Desc, *Desc) : int32
+external hashdesc(*Desc) : uword
+external rt_alloc_block(uword) : *byte
+external rt_alloc_ptrs(uword) : **Telem
+external rt_fatal(*byte)
+external serial_list : word
+external serial_set : word
+external serial_table : word
+external nulldesc : Desc
+
+# more of rt.h's layouts
+$define T_Lrgint 2
+$define T_Cset   4
+$define T_File   5
+$define T_Proc   6
+$define T_Record 7
+$define T_Table  12
+$define T_Coexpr 18
+$define T_Tvsubs 20
+$define T_Tvtbl  21
+$define T_Tvkywd 22
+$define T_Gen    31
+$define T_Method 34
+
+$define F_Nqual  16r8000000000000000
+$define F_Ptr    16r1000000000000000
+
+# GC kinds (rt.h GK_*)
+$define GK_Free    0
+$define GK_Atomic  1
+$define GK_Block   2
+$define GK_Descs   3
+$define GK_Ptrs    4
+$define GK_ActRecs 5
+$define GK_Frame   6
+
+record .CsEntry(kind:int32, id:int32, efp:int32, gfp:int32, aux:int32, pad:int32)
+signature .StepFn(*Frame)
+record .Frame(code:StepFn, rp:int32, sig:int32, caller:*Frame, proc:*Proc, retdest:*Desc, cs:*CsEntry, efp:int32, gfp:int32, csp:int32, cscap:int32, line:int32, scan_saved:int32, nslots:int32, level:int32, slots:[0]Desc)
+record .RecType(title:word, nfields:word, serial:word, ctor:*byte, name:Desc, fnames:*Desc)
+record .Record(title:word, id:word, rt:*RecType, fields:[0]Desc)
+record .File(title:word, fp:*byte, status:word, name:Desc, fd:int32, aux:*byte, extra:Desc)
+record .ActRec(ce:*CoExpr, count:word)
+record .CoExpr(title:word, id:word, size:word, cur:*Frame, pristine:*Frame, activator:*CoExpr, astk:*ActRec, nact:word, actcap:word, tvalloc:*Desc, xslot:word, tstate:word, isthread:word, joined:word, tnext:*CoExpr, tall:*CoExpr, tcur:*CoExpr, inbox:Desc, outbox:Desc, inlimit:word, outlimit:word, wkind:word, wq:Desc, wval:Desc, wdest:*Desc, wakeat:word, wid:word, wcount:word, tsubj:Desc, tpos:word, tlevel:word, prog:*Prog)
+# (tstate ... tlevel: Unicon threads, see rt_thread.ticn)
+record .Tvsubs(title:word, len:word, pos:word, var:Desc)
+record .Tvtbl(title:word, t:*Table, key:Desc)
+record .Method(title:word, proc:Desc, self:Desc)
+signature .GenResume(*Desc, *Gen) : int32
+record .Gen(title:word, resume:GenResume, d:[4]Desc, w:[4]word, p:*byte)
+record .Bigint(title:word, alloc:int32, size:int32, limbs:*byte)
+record .GlobalEntry(name:*byte, var:*Desc)
+
+external rt_alloc_atomic(uword) : *byte
+external rt_alloc_descs(uword) : *Desc
+
+# descriptors (rt.h D_*); a real's v is a double: see DescR
+record .DescR(dw:uword, r:double)
+record .Cset(title:word, size:word, bits:[4]uword)
+$define F_Var      16r4000000000000000
+$define F_Typecode 16r2000000000000000
+$define D_Null     16rA000000000000000
+$define D_Integer  16rA000000000000001
+$define D_Lrgint   16rB000000000000002
+$define D_Real     16rA000000000000003
+$define D_Cset     16rB000000000000004
+$define D_List     16rB000000000000008
+$define D_Set      16rB00000000000000A
+$define D_Var      16rD000000000000000
+$define S_Ret  0
+$define S_Fail 1
+$define S_Susp 2
+$define S_Block 3        # a built-in function: the thread waits (rt_thread.ticn)
+
+external rt_error(int32, *Desc) : noreturn
+external deref(*Desc, *Desc)
+external assign(*Desc, *Desc) : int32
+external cnv_num(*Desc, *Desc) : int32
+external rt_cnv_str(*Desc, *Desc) : int32
+external cnv_cset(*Desc, **Cset) : int32
+external get_str(*Desc) : Desc
+external get_cset(*Desc) : *Cset
+external cset_new() : *Cset
+external cset_size(*Cset) : word
+external lexcmp(*Desc, *Desc) : int32
+external big_arith(int32, *Desc, *Desc) : Desc
+external big_neg(*Desc) : Desc
+external big_cmp(*Desc, *Desc) : int32
+external big_to_real(*Desc) : double
+external memcpy(*byte, *byte, uword) : *byte
+external list_new(word, *Desc) : *List
+external list_put(*List, *Desc)
+external table_new(int32, *Desc) : *Table
+external table_lookup(*Table, *Desc, uword) : *Telem
+external table_insert(*Table, *Desc, *Desc) : *Telem
+external rt_is_object(*RecType) : int32
+external rt_dbm_size(*File) : word
+external rt_msg_size(*File) : word
+external rt_msg_subsc(*File, *Desc, *Desc) : int32
+external rt_msg_keys(*File) : *List
+external rt_msg_delete(*File, *Desc)
+external rt_msg_pop(*File, *Desc) : int32
+external rt_list_gen(*Desc, *Desc, *List) : int32
+$define Fs_Msg    8r200000
+$define T_Integer 1
+$define T_Real    3
+$define Fs_Dbm    8r100000
+
+$define D_Proc    16rB000000000000006
+$define D_Record  16rB000000000000007
+$define D_Table   16rB00000000000000C
+$define D_Coexpr  16rB000000000000012
+$define D_Tvsubs  16rF000000000000014
+$define D_Tvtbl   16rF000000000000015
+$define D_Gen     16rB00000000000001F
+$define D_Method  16rB000000000000022
+$define T_Tvkywd_ 22
+record .Tvkywd(title:word, kind:int32)
+
+external icn_compat : int32
+external k_pos : word
+external k_random : word
+external cvpos(word, word) : word
+external rt_cnv_int(*Desc, *word) : int32
+external rt_cnv_real(*Desc, *double) : int32
+external gen_new(GenResume) : *Gen
+external list_elem(*List, word) : *Desc
+external list_new_sized(word) : *List
+external file_readline(*File, *Desc) : int32
+external rt_mkrec(*RecType) : *Record
+external rt_restore_pos(word)
+external memcmp(*byte, *byte, uword) : int32
+signature .BiFn(*Desc, int32, *Desc, *Desc) : int32
+record .Proc(title:word, kind:int32, nparam:int32, nlocals:int32, nslots:int32, ncs:int32, flags:int32, code:StepFn, bfn:BiFn, rec:*RecType, name:Desc, file:*byte, lnames:*Desc, nstatics:int32, statics:*byte)
+external memset(*byte, int32, uword) : *byte
+external memmove(*byte, *byte, uword) : *byte
+# the running program's tables (rt_main.ticn: they change when control
+# passes to a program loaded by load())
+external icn_globals : *GlobalEntry
+external icn_nglobals : int32
+external icn_statics : **Desc
+external icn_nstatics : int32
+external rt_curprog : *Prog
+# a program: its tables and its own keywords (rt_main.ticn, load())
+record .Prog(globals:*GlobalEntry, nglobals:int32, statics:**Desc, nstatics:int32, compat:int32, errconv:int32, main:*Proc, kmain:*CoExpr, input:Desc, output:Desc, errout:Desc, progname:Desc, subject:Desc, pos:word, trace:word, error:word, random:word, dump:word, parent:*Prog, nxt:*Prog, evsource:Desc, evcode:Desc, evvalue:Desc, evmask:Desc, vmask:Desc, evcaller:*CoExpr, evres:*Desc, exited:word, evcur:*CoExpr, handle:*byte)
+external strlen(*byte) : uword
+external anycmp(*Desc, *Desc) : int32

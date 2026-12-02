@@ -1,0 +1,79 @@
+window_1:1(probe) window
+width=200
+height=150
+size="200,150"
+fg="black"
+bg="white"
+font="fixed"
+fheight=13
+fwidth=6
+ascent=11
+descent=2
+leading=13
+rows=12
+columns=33
+row=1
+col=1
+x=0
+y=11
+dx=0
+dy=0
+linewidth=1
+linestyle="solid"
+fillstyle="solid"
+drawop="copy"
+reverse="off"
+echo="on"
+cursor="off"
+resize="off"
+label="probe"
+canvas="normal"
+depth=24
+pattern="black"
+clipx=&null
+red red blue blue
+3
+65535,0,0 21845,21845,65535 4626,13364,22102 100,200,300
+30 0
+65535,65535,65535 65535,65535,65535 65535,65535,65535 65535,65535,65535 0,0,65535 0,0,65535 65535,65535,65535 0,0,65535 0,0,65535 
+0,0,0 0,0,0 0,0,0 
+65535,65535,65535 
+12 24 2 3
+24 5
+"fixed" font found 12
+0123456789ABCDEF 0,0,0 r
+6
+"a" 5 6 1 1
+-1 7 8
+&null
+green black 5 window_1:2(probe)
+480,156 12 80
+&null
+X....X....X....X
+&null
+0,0,0 65535,65535,65535 0,0,0 
+144 1
+curve pixels 94
+circle pixels 131
+poly pixels 730
+copied pixels 25
+on 
+0,0,0 reverse
+dashed
+1 4
+window_3:4(d) &null
+window_3:4(d) 4,#9696
+white 4
+2:24 3:37 4:46 4:46 4:46 4:46 
+line pixels 80
+line pixels 80
+8 colors: 0,0,0=374 0,0,65535=374 0,65535,0=374 0,65535,65535=374 65535,0,0=374 65535,0,65535=374 65535,65535,0=374 65535,65535,65535=454
+4 0 46
+"hi"
+red white 5 0 window window_5:7(img)
+red 5
+8 colors: 0,0,0=374 0,0,65535=374 0,65535,0=374 0,65535,65535=374 65535,0,0=374 65535,0,65535=374 65535,65535,0=374 65535,65535,65535=454
+4 0 46
+"hi"
+red black 5 0 window window_6:9(img)
+red 5

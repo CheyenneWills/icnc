@@ -1,0 +1,777 @@
+#
+# rt_gc.ticn -- a precise, non-moving mark-sweep garbage collector, in
+# typed Icon (see compiler/sysgen.icn).
+#
+# Precision comes from the stackless execution model: collections happen
+# only at safe points in compiled code (procedure entry, the dispatch block
+# reached on every resumption/backtrack, and label blocks).  At those
+# points no runtime function is active and no Icon value is held in a
+# register or on the native stack, so the roots are exactly
+#
+#    - the current frame (and everything reachable from it: its caller
+#      chain, suspended callees, generator states, co-expressions, ...),
+#    - the Icon global and static variables (tables emitted by icnc),
+#    - a few runtime globals (&subject, &main, &current, ...), the root
+#      stack of C code (rt_pushroot) and the modules' markers.
+#
+# Allocation never collects; when enough has been allocated it sets
+# rt_gc_pending and the next safe point calls rt_gc_collect().
+#
+# Every object records what it contains (its "kind"), so scanning is
+# exact.  Objects never move, so interior pointers (variables pointing
+# into frames, list blocks and records; substrings pointing into strings)
+# are resolved to their containing object through a page map.
+#
+#    small objects (<= 32K)  size-class chunks of 1MB, aligned to 1MB
+#    large objects           aligned_alloc'd, every 4K page registered
+#
+
+$include "rt_types.ticn"
+
+$define CHUNK_SHIFT  20
+$define CHUNK_SIZE   1048576
+$define MAXSMALL     32768
+$define LPAGE_SHIFT  12
+$define NCLASSES     40
+$define MAXROOTS     4096
+$define DEFTHRESHOLD 8388608     # smaller heaps stay in cache
+$define FRAME_SLOTS  80          # offset of Frame.slots
+$define CSENTRY      24          # size of CsEntry
+
+# a hash map from page numbers to chunk / large-object headers; keys are
+# stored + 2, so that 0 is empty and 1 deleted
+record .PMap(keys:*uword, vals:**byte, cap:uword, used:uword)
+
+record .Chunk(objsize:uint32, nobjs:uint32, cls:uint32, pad:uint32, magic:uword, base:*byte, kinds:*byte, marks:*byte, nxt:*Chunk)
+record .Large(size:uword, total:uword, kind:byte, mark:byte, nxt:*Large, pad:uword)
+record .MarkItem(obj:*byte, size:uword, kind:word)
+
+signature .MarkFn(*Desc)
+signature .Marker(MarkFn)
+signature .WalkFn(*byte, *byte)
+
+external aligned_alloc(uword, uword) : *byte
+external calloc(uword, uword) : *byte
+external realloc(*byte, uword) : *byte
+external free(*byte)
+external getenv(*byte) : *byte
+external strtoull(*byte, *byte, int32) : uword
+external fprintf(*byte, *byte, ...) : int32
+external stderr : *byte
+external rt_dispatch_signals()
+external rt_cat_reset()
+external rt_sigpending : uword
+external rt_sighandlers : [65]Desc
+external rt_curframe : *Frame
+external k_current : *CoExpr
+external k_main : *CoExpr
+external k_subject : Desc
+external k_progname : Desc
+external k_input : Desc
+external k_output : Desc
+external k_errout : Desc
+external rt_errval : Desc
+external rt_progs : *Prog
+
+global class_sizes:[40]uint32, size_class:[2049]byte
+global chunks:[40]*Chunk, freelist:[40]*byte, larges:*Large
+global chunkmap:PMap, largemap:PMap
+global bytes_since_gc:uword, live_after_gc:uword, heap_bytes:uword
+global gc_threshold:uword, fixed_threshold:uword, recycle_state:word
+global rt_gc_pending:int32, rt_gc_count:word, rt_alloc_str:uword, rt_alloc_blk:uword
+global mstack:*MarkItem, msp:uword, mcap:uword
+global rt_roots:[4096]*Desc, rt_nroots:int32
+global markers:[32]Marker, nmarkers:word
+
+# the allocation fast path is specialized into each allocator
+inline gc_alloc_z, gc_alloc, objindex, chunk_of
+
+#---------------------------------------------------------------------------
+# The page map.
+#---------------------------------------------------------------------------
+
+procedure .phash(k:uword) : uword
+    return shift_right(k * 16r9E3779B97F4A7C15, 17)
+end
+
+procedure .pmap_grow(m:*PMap)
+    local n:PMap, i:uword
+    n.cap := if0(m.cap * 2, 1024)
+    n.used := 0
+    n.keys := calloc(n.cap, WordSize)
+    n.vals := calloc(n.cap, WordSize)
+    if /n.keys | /n.vals then rt_fatal("out of memory (page map)")
+    i := 0
+    while i < m.cap do {
+        if m.keys[i] > 1 then pmap_put(n, m.keys[i] - 2, m.vals[i])     # undo the offset
+        i +:= 1
+    }
+    free(m.keys)
+    free(m.vals)
+    m[0] := n
+end
+
+# x, or d when x is 0
+procedure .if0(x:uword, d:uword) : uword
+    if x = 0 then return d
+    return x
+end
+
+procedure .pmap_put(m:*PMap, k:uword, v:*byte)
+    local i:uword
+    k +:= 2
+    if (m.used + 1) * 2 > m.cap then pmap_grow(m)
+    i := iand(phash(k), m.cap - 1)
+    while m.keys[i] > 1 & m.keys[i] ~= k do i := iand(i + 1, m.cap - 1)
+    if m.keys[i] <= 1 then m.used +:= 1
+    m.keys[i] := k
+    m.vals[i] := v
+end
+
+procedure .pmap_get(m:*PMap, k:uword) : *byte
+    local i:uword
+    if m.cap = 0 then return &null
+    k +:= 2
+    i := iand(phash(k), m.cap - 1)
+    while m.keys[i] ~= 0 do {
+        if m.keys[i] = k then return m.vals[i]
+        i := iand(i + 1, m.cap - 1)
+    }
+    return &null
+end
+
+procedure .pmap_del(m:*PMap, k:uword)
+    local i:uword
+    if m.cap = 0 then return
+    k +:= 2
+    i := iand(phash(k), m.cap - 1)
+    while m.keys[i] ~= 0 do {
+        if m.keys[i] = k then {
+            m.keys[i] := 1
+            m.vals[i] := &null
+            return
+        }
+        i := iand(i + 1, m.cap - 1)
+    }
+end
+
+#---------------------------------------------------------------------------
+# Small objects: size-class chunks.
+#---------------------------------------------------------------------------
+
+# 16 to 128 by 16, then four steps per doubling up to 32768
+procedure .init_classes()
+    local n:word, v:word, k:word, c:word, i:word
+    n := 0
+    while n < 8 do {
+        class_sizes[n] := 16 * (n + 1)
+        n +:= 1
+    }
+    v := 128
+    while n < NCLASSES do {
+        k := 1
+        while k <= 4 do {
+            class_sizes[n] := v + k * (v / 4)
+            n +:= 1
+            k +:= 1
+        }
+        v *:= 2
+    }
+    c := 0
+    i := 0
+    while i <= MAXSMALL / 16 do {
+        while class_sizes[c] < i * 16 do c +:= 1
+        size_class[i] := c
+        i +:= 1
+    }
+end
+
+# object index within a chunk without a division: offsets are < 2^20 and
+# sizes <= 2^15, so the 40-bit reciprocal is exact
+procedure .objindex(ch:*Chunk, p:*byte) : uword
+    return shift_right((p - ch.base) * ch.magic, 40)
+end
+
+# the chunk containing small object p (chunks are 1MB-aligned)
+procedure .chunk_of(p:*byte) : *Chunk
+    return iand(p, icom(CHUNK_SIZE - 1))
+end
+
+procedure .new_chunk(c:word)
+    local mem:*byte, ch:*Chunk, sz:uword, n:uword, b:uword, o:**byte, i:uword
+    mem := aligned_alloc(CHUNK_SIZE, CHUNK_SIZE)
+    if /mem then rt_fatal("out of memory")
+    ch := mem
+    sz := class_sizes[c]
+    n := (CHUNK_SIZE - sizeof(Chunk) - 32) / (sz + 2)
+    ch.objsize := sz
+    ch.cls := c
+    ch.magic := shift_left(1, 40) / sz + 1
+    ch.kinds := mem + sizeof(Chunk)
+    ch.marks := ch.kinds + n
+    b := ch.marks + n
+    ch.base := iand(b + 15, icom(15))
+    while ch.base + n * sz > mem + CHUNK_SIZE do n -:= 1
+    ch.nobjs := n
+    memset(ch.kinds, 0, n)
+    memset(ch.marks, 0, n)
+    ch.nxt := chunks[c]
+    chunks[c] := ch
+    pmap_put(chunkmap, shift_right(mem, CHUNK_SHIFT), ch)
+    heap_bytes +:= CHUNK_SIZE
+    # thread the objects onto the free list (in address order)
+    i := n
+    while i > 0 do {
+        i -:= 1
+        o := ch.base + i * sz
+        o[0] := freelist[c]
+        freelist[c] := o
+    }
+end
+
+# zero: bytes to clear at the start of a small object (scanned parts must
+# start zeroed; a frame's control stack and atomic data need not)
+procedure .gc_alloc_z(n:uword, kind:word, zero:uword) : *byte
+    local c:word, o:**byte, sz:uword, ch:*Chunk
+    if n = 0 then n := 1
+    if n <= MAXSMALL then {
+        c := size_class[(n + 15) / 16]
+        if /freelist[c] then new_chunk(c)
+        o := freelist[c]
+        freelist[c] := o[0]
+        sz := class_sizes[c]
+        if zero ~= 0 then {
+            if zero > sz then zero := sz
+            memset(o, 0, zero)
+        }
+        ch := chunk_of(o)
+        ch.kinds[objindex(ch, o)] := kind
+        bytes_since_gc +:= sz
+        if kind = GK_Atomic then rt_alloc_str +:= sz else rt_alloc_blk +:= sz
+        if bytes_since_gc > gc_threshold then rt_gc_pending := 1
+        return o
+    }
+    return gc_alloc_large(n, kind)
+end
+
+procedure .gc_alloc_large(n:uword, kind:word) : *byte
+    local total:uword, L:*Large, p:uword
+    total := iand(sizeof(Large) + n + 4095, icom(4095))
+    L := aligned_alloc(4096, total)
+    if /L then rt_fatal("out of memory")
+    if kind ~= GK_Atomic then memset(L, 0, total)
+    else memset(L, 0, sizeof(Large))
+    L.size := n
+    L.total := total
+    L.kind := kind
+    L.nxt := larges
+    larges := L
+    p := L
+    while p < L + total do {
+        pmap_put(largemap, shift_right(p, LPAGE_SHIFT), L)
+        p +:= 4096
+    }
+    heap_bytes +:= total
+    bytes_since_gc +:= total
+    if kind = GK_Atomic then rt_alloc_str +:= total else rt_alloc_blk +:= total
+    if bytes_since_gc > gc_threshold then rt_gc_pending := 1
+    return L + sizeof(Large)
+end
+
+procedure .gc_alloc(n:uword, kind:word) : *byte
+    if kind = GK_Atomic then return gc_alloc_z(n, kind, 0)
+    return gc_alloc_z(n, kind, MAXSMALL)
+end
+
+procedure .rt_alloc_block(n:uword) : *byte
+    return gc_alloc(n, GK_Block)
+end
+
+procedure .rt_alloc_atomic(n:uword) : *byte
+    return gc_alloc(n, GK_Atomic)
+end
+
+procedure .rt_alloc_descs(n:uword) : *Desc
+    return gc_alloc(n, GK_Descs)
+end
+
+procedure .rt_alloc_ptrs(n:uword) : **Telem
+    return gc_alloc(n, GK_Ptrs)
+end
+
+procedure .rt_alloc_actrecs(n:uword) : *byte
+    return gc_alloc(n, GK_ActRecs)
+end
+
+procedure .rt_alloc_frame(n:uword) : *byte
+    return gc_alloc(n, GK_Frame)
+end
+
+# a frame: only the header and slots are scanned and need clearing
+procedure .rt_alloc_frame_z(n:uword, zero:uword) : *byte
+    return gc_alloc_z(n, GK_Frame, zero)
+end
+
+#
+# Frame recycling.  A frame that has returned or failed is dead: its
+# caller's call-site slot was cleared, and no variable pointing into it can
+# have escaped (arguments, assignments and returned values are
+# dereferenced).  It goes straight back on its size class's free list, so
+# the next call reuses it while it is still in cache, and it doesn't count
+# towards the next collection.  Large frames are left to the collector.
+# ICNC_NORECYCLE=1 disables this (for testing).
+#
+procedure .rt_free_frame(f:*Frame)
+    local sz:uword, ch:*Chunk, i:uword, o:**byte
+    if recycle_state ~= 1 then {
+        if recycle_state = 2 then return
+        recycle_state := 1
+        if \getenv("ICNC_NORECYCLE") then {
+            recycle_state := 2
+            return
+        }
+    }
+    sz := FRAME_SLOTS + f.nslots * sizeof(Desc) + f.cscap * CSENTRY
+    if sz > MAXSMALL then return         # a large frame: left to the collector
+    ch := chunk_of(f)
+    i := objindex(ch, f)
+    if ch.kinds[i] ~= GK_Frame then return
+    ch.kinds[i] := GK_Free
+    o := f
+    o[0] := freelist[ch.cls]
+    freelist[ch.cls] := o
+    if bytes_since_gc >= ch.objsize then bytes_since_gc -:= ch.objsize
+end
+
+#---------------------------------------------------------------------------
+# Marking.
+#---------------------------------------------------------------------------
+
+procedure .mpush(obj:*byte, size:uword, kind:word)
+    local it:*MarkItem
+    if msp = mcap then {
+        mcap := if0(mcap * 2, 4096)
+        mstack := realloc(mstack, mcap * sizeof(MarkItem))
+        if /mstack then rt_fatal("out of memory (mark stack)")
+    }
+    it := mstack[msp]
+    it.obj := obj
+    it.size := size
+    it.kind := kind
+    msp +:= 1
+end
+
+# mark the object containing address p, if it is a heap object
+procedure .mark_ptr(p:*byte)
+    local ch:*Chunk, i:uword, L:*Large
+    if /p then return
+    if ch := pmap_get(chunkmap, shift_right(p, CHUNK_SHIFT)) & \ch then {
+        if p < ch.base then return
+        i := objindex(ch, p)
+        if i >= ch.nobjs | ch.kinds[i] = 0 | ch.marks[i] ~= 0 then return
+        ch.marks[i] := 1
+        if ch.kinds[i] ~= GK_Atomic then
+            mpush(ch.base + i * ch.objsize, ch.objsize, ch.kinds[i])
+        return
+    }
+    L := pmap_get(largemap, shift_right(p, LPAGE_SHIFT))
+    if \L then {
+        if p < L + sizeof(Large) | L.mark ~= 0 then return
+        L.mark := 1
+        if L.kind ~= GK_Atomic then mpush(L + sizeof(Large), L.size, L.kind)
+    }
+end
+
+# the start of the live heap object containing address p, or null (used
+# by name() to find the structure a variable points into)
+procedure .rt_gc_base(p:*byte) : *byte
+    local ch:*Chunk, i:uword, L:*Large
+    ch := pmap_get(chunkmap, shift_right(p, CHUNK_SHIFT))
+    if \ch then {
+        if p < ch.base then return &null
+        i := objindex(ch, p)
+        if i >= ch.nobjs | ch.kinds[i] = 0 then return &null
+        return ch.base + i * ch.objsize
+    }
+    L := pmap_get(largemap, shift_right(p, LPAGE_SHIFT))
+    if \L & p >= L + sizeof(Large) then return L + sizeof(Large)
+    return &null
+end
+
+# the list whose first element block is head, found by searching the heap
+# (element blocks have no back pointer; used only by name())
+procedure .rt_gc_find_list(head:*Lelem) : *List
+    local c:word, ch:*Chunk, i:uword, l:*List
+    c := 0
+    while c < NCLASSES do {
+        ch := chunks[c]
+        while \ch do {
+            if ch.objsize >= sizeof(List) then {
+                i := 0
+                while i < ch.nobjs do {
+                    if ch.kinds[i] = GK_Block then {
+                        l := ch.base + i * ch.objsize
+                        if iand(l.title, 16rff) = T_List & l.head = head then return l
+                    }
+                    i +:= 1
+                }
+            }
+            ch := ch.nxt
+        }
+        c +:= 1
+    }
+    return &null
+end
+
+procedure .mark_desc(d:*Desc)
+    if iand(d.dw, F_Nqual) = 0 then {          # a string
+        if d.dw ~= 0 then mark_ptr(d.v)
+    } else if iand(d.dw, F_Ptr) ~= 0 then mark_ptr(d.v)
+end
+
+procedure .mark_descs(d:*Desc, n:word)
+    local i:word
+    i := 0
+    while i < n do {
+        mark_desc(d[i])
+        i +:= 1
+    }
+end
+
+procedure .scan_block(obj:*byte)
+    local t:word, w:*word, l:*List, b:*Lelem, tb:*Table, e:*Telem, r:*Record, f:*File
+    local c:*CoExpr, ts:*Tvsubs, m:*Method, tt:*Tvtbl, g:*Gen, bi:*Bigint
+    w := obj
+    t := iand(w[0], 16rff)
+    if t = (T_Cset | T_Proc | T_Tvkywd) then return
+    if t = T_List then {
+        l := obj
+        mark_ptr(l.head)
+        mark_ptr(l.tail)
+        return
+    }
+    if t = T_Lelem then {
+        b := obj
+        mark_ptr(b.nxt)
+        mark_ptr(b.prev)
+        mark_descs(b.slots, b.nslots)
+        return
+    }
+    if t = (T_Table | T_Set) then {
+        tb := obj
+        mark_ptr(tb.buckets)
+        mark_desc(tb.def)
+        return
+    }
+    if t = T_Telem then {                       # also deleted elements
+        e := obj
+        mark_ptr(e.chain)
+        mark_desc(e.key)
+        mark_desc(e.val)
+        return
+    }
+    if t = T_Record then {
+        r := obj
+        mark_ptr(r.rt)
+        mark_descs(r.fields, r.rt.nfields)
+        return
+    }
+    if t = T_File then {
+        f := obj
+        mark_desc(f.name)
+        mark_desc(f.extra)
+        return
+    }
+    if t = T_Coexpr then {
+        c := obj
+        mark_ptr(c.cur)
+        mark_ptr(c.pristine)
+        mark_ptr(c.activator)
+        mark_ptr(c.astk)
+        mark_ptr(c.tvalloc)
+        mark_ptr(c.tnext)
+        mark_ptr(c.tall)
+        mark_ptr(c.tcur)
+        mark_desc(c.inbox)
+        mark_desc(c.outbox)
+        mark_desc(c.wq)
+        mark_desc(c.wval)
+        mark_desc(c.tsubj)
+        return
+    }
+    if t = T_Tvsubs then {
+        ts := obj
+        mark_desc(ts.var)
+        return
+    }
+    if t = T_Method then {
+        m := obj
+        mark_desc(m.proc)
+        mark_desc(m.self)
+        return
+    }
+    if t = T_Tvtbl then {
+        tt := obj
+        mark_ptr(tt.t)
+        mark_desc(tt.key)
+        return
+    }
+    if t = T_Gen then {
+        g := obj
+        mark_descs(g.d, 4)
+        mark_ptr(g.p)
+        return
+    }
+    if t = T_Lrgint then {
+        bi := obj
+        mark_ptr(bi.limbs)
+        return
+    }
+    # patterns (rt_pattern.ticn): their blocks hold descriptors and pointers
+    # at fixed places
+    if t = 35 then {                            # pattern: its root node
+        mark_ptr(w[3])
+        return
+    }
+    if t = 36 then {                            # node: a, b, l, r
+        mark_descs(obj + 24, 2)
+        mark_ptr(w[7])
+        mark_ptr(w[8])
+        return
+    }
+    if t = 37 then {                            # continuation: node, next
+        mark_ptr(w[2])
+        mark_ptr(w[4])
+        return
+    }
+    if t = 38 then {                            # assignment: var, next
+        mark_descs(obj + 8, 1)
+        mark_ptr(w[5])
+        return
+    }
+    if t = 39 then {                            # choice point: node, cont, pend, next
+        mark_ptr(w[2])
+        mark_ptr(w[5])
+        mark_ptr(w[6])
+        mark_ptr(w[7])
+        return
+    }
+    if t = 40 then {                            # match state: subject, node, cont, pend, top, prev
+        mark_descs(obj + 8, 1)
+        mark_ptr(w[3])
+        mark_ptr(w[4])
+        mark_ptr(w[5])
+        mark_ptr(w[6])
+        mark_ptr(w[7])
+        return
+    }
+    rt_fatal("garbage collector: unknown block type")
+end
+
+procedure .scan(it:*MarkItem)
+    local obj:*byte, i:uword, p:**byte, a:*ActRec, f:*Frame
+    obj := it.obj
+    if it.kind = GK_Descs then mark_descs(obj, it.size / sizeof(Desc))
+    else if it.kind = GK_Ptrs then {
+        p := obj
+        i := 0
+        while i < it.size / WordSize do {
+            mark_ptr(p[i])
+            i +:= 1
+        }
+    } else if it.kind = GK_ActRecs then {
+        a := obj
+        i := 0
+        while i < it.size / sizeof(ActRec) do {
+            mark_ptr(a[i].ce)
+            i +:= 1
+        }
+    } else if it.kind = GK_Frame then {
+        f := obj
+        mark_ptr(f.caller)
+        mark_ptr(f.retdest)
+        mark_descs(f.slots, f.nslots)
+    } else if it.kind = GK_Block then scan_block(obj)
+end
+
+#---------------------------------------------------------------------------
+# Roots and the collection.
+#---------------------------------------------------------------------------
+
+# modules with their own global values register a marker
+procedure .rt_add_marker(fn:Marker)
+    local i:word
+    i := 0
+    while i < nmarkers do {
+        if markers[i] = fn then return
+        i +:= 1
+    }
+    if nmarkers >= 32 then rt_fatal("too many GC markers")
+    markers[nmarkers] := fn
+    nmarkers +:= 1
+end
+
+procedure .mark_roots(f:*Frame)
+    local i:word, p:*Prog
+    mark_ptr(f)
+    mark_ptr(rt_curframe)
+    mark_ptr(k_current)
+    mark_ptr(k_main)
+    mark_desc(k_subject)
+    mark_desc(k_progname)
+    mark_desc(k_input)
+    mark_desc(k_output)
+    mark_desc(k_errout)
+    mark_desc(rt_errval)
+    # every program's globals, statics and keywords (rt_main.ticn)
+    p := rt_progs
+    while \p do {
+        every i := 0 to p.nglobals - 1 do mark_desc(p.globals[i].var)
+        every i := 0 to p.nstatics - 1 do mark_desc(p.statics[i])
+        mark_ptr(p.kmain)
+        mark_ptr(p.evcaller)
+        mark_ptr(p.evcur)
+        mark_descs(p.input, 3)                  # input, output, errout
+        mark_descs(p.progname, 2)               # progname, subject
+        mark_descs(p.evsource, 5)               # evsource ... vmask
+        p := p.nxt
+    }
+    i := 0
+    while i < rt_nroots do {
+        mark_desc(rt_roots[i])
+        i +:= 1
+    }
+    mark_descs(rt_sighandlers, 65)
+    i := 0
+    while i < nmarkers do {
+        markers[i](mark_desc)
+        i +:= 1
+    }
+end
+
+procedure .sweep()
+    local live:uword, c:word, ch:*Chunk, sz:uword, i:uword, o:**byte, L:*Large, prev:*Large
+    local nxt:*Large, p:uword
+    live := 0
+    c := 0
+    while c < NCLASSES do {
+        freelist[c] := &null
+        ch := chunks[c]
+        while \ch do {
+            sz := ch.objsize
+            i := ch.nobjs
+            while i > 0 do {
+                i -:= 1
+                if ch.kinds[i] ~= 0 & ch.marks[i] ~= 0 then {
+                    ch.marks[i] := 0
+                    live +:= sz
+                } else {
+                    ch.kinds[i] := 0
+                    o := ch.base + i * sz
+                    o[0] := freelist[c]
+                    freelist[c] := o
+                }
+            }
+            ch := ch.nxt
+        }
+        c +:= 1
+    }
+    prev := &null
+    L := larges
+    while \L do {
+        nxt := L.nxt
+        if L.mark ~= 0 then {
+            L.mark := 0
+            live +:= L.total
+            prev := L
+        } else {
+            if /prev then larges := nxt else prev.nxt := nxt
+            p := L
+            while p < L + L.total do {
+                pmap_del(largemap, shift_right(p, LPAGE_SHIFT))
+                p +:= 4096
+            }
+            heap_bytes -:= L.total
+            free(L)
+        }
+        L := nxt
+    }
+    live_after_gc := live
+end
+
+procedure .rt_gc_collect(f:*Frame)
+    local it:MarkItem
+    rt_gc_pending := 0
+    rt_gc_count +:= 1
+    if rt_sigpending ~= 0 then rt_dispatch_signals()
+    mark_roots(f)
+    while msp > 0 do {
+        msp -:= 1
+        it := mstack[msp]               # a copy: scanning may grow the stack
+        scan(it)
+    }
+    sweep()
+    rt_cat_reset()                     # the append buffer may have been freed
+    bytes_since_gc := 0
+    if fixed_threshold ~= 0 then gc_threshold := fixed_threshold
+    else {
+        gc_threshold := DEFTHRESHOLD
+        if live_after_gc > DEFTHRESHOLD then gc_threshold := live_after_gc
+    }
+    if \getenv("ICNC_GCSTATS") then
+        fprintf(stderr, "[gc %lld: live %zu KB, heap %zu KB]\n", rt_gc_count,
+                shift_right(live_after_gc, 10), shift_right(heap_bytes, 10))
+end
+
+procedure .rt_gc_init()
+    local t:*byte
+    init_classes()
+    gc_threshold := DEFTHRESHOLD
+    t := getenv("ICNC_GCTHRESHOLD")
+    if \t then gc_threshold := fixed_threshold := strtoull(t, &null, 10)
+end
+
+procedure .rt_heap_bytes() : uword
+    return heap_bytes
+end
+
+# usable size of the object starting at p (for in-place string growth)
+procedure .rt_alloc_size(p:*byte) : uword
+    local ch:*Chunk, L:*Large
+    ch := pmap_get(chunkmap, shift_right(p, CHUNK_SHIFT))
+    if \ch then return ch.objsize
+    L := pmap_get(largemap, shift_right(p, LPAGE_SHIFT))
+    if \L then return L.total - sizeof(Large)
+    return 0
+end
+
+# visit every allocated block (live or not yet collected), as Unicon's
+# structure() walks its block region
+procedure .rt_gc_walk(fn:WalkFn, arg:*byte)
+    local c:word, ch:*Chunk, i:uword, L:*Large
+    c := 0
+    while c < NCLASSES do {
+        ch := chunks[c]
+        while \ch do {
+            i := 0
+            while i < ch.nobjs do {
+                if ch.kinds[i] = GK_Block then fn(ch.base + i * ch.objsize, arg)
+                i +:= 1
+            }
+            ch := ch.nxt
+        }
+        c +:= 1
+    }
+    L := larges
+    while \L do {
+        if L.kind = GK_Block then fn(L + sizeof(Large), arg)
+        L := L.nxt
+    }
+end
+
+# a collection is due (rt_safepoint: the safe point may be only for a
+# thread switch)
+procedure .rt_gc_needed() : int32
+    if bytes_since_gc > gc_threshold then return 1
+    return 0
+end

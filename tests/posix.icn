@@ -1,0 +1,118 @@
+# Unicon's POSIX interface: deterministic checks only
+global got
+
+procedure handler(s)
+   got := s
+end
+
+procedure main()
+   local d, f, p, L, s, r, pid, st, t, old, fd2
+
+   # processes and users
+   write(getpid() > 0 & "getpid ok")
+   write(getppid() > 0 & "getppid ok")
+   write(type(getuid()), " ", getuid() == geteuid() & "uid=euid")
+   write(type(getgid()))
+   r := getpw(getuid()) | stop("getpw failed")
+   write(type(r), " ", r.name == getuid() & "pw name ok", " ", type(r.uid))
+   r := getgr(getgid()) | stop("getgr failed")
+   write(type(r), " ", r.name == getgid() & "gr name ok")
+
+   # errno and sys_errstr
+   rmdir("/nonexistent/dir/x") | write("rmdir failed, errno ", &errno, " ", sys_errstr(&errno))
+   write(sys_errstr(2))
+
+   # directories and files
+   d := "posix-test-dir." || getpid()
+   mkdir(d) | stop("mkdir failed")
+   write("mkdir ok")
+   mkdir(d) | write("second mkdir fails: ", sys_errstr(&errno))
+   f := open(d || "/a.txt", "w") | stop("open")
+   write(f, "hello world")
+   close(f)
+   st := stat(d || "/a.txt")
+   write("size ", st.size, " mode ", st.mode[1])
+   chmod(d || "/a.txt", "rwx------") | stop("chmod")
+   write("mode ", stat(d || "/a.txt").mode)
+   chmod(d || "/a.txt", 8r640)
+   write("mode ", stat(d || "/a.txt").mode)
+   symlink("a.txt", d || "/link") | stop("symlink")
+   write("readlink ", readlink(d || "/link"))
+   write("lstat ", lstat(d || "/link").mode[1], " ", image(lstat(d || "/link").symlink))
+   write("stat ", stat(d || "/link").mode[1], " ", image(stat(d || "/link").symlink))
+   write("owner ", stat(d || "/a.txt").uid == getuid() & "ok")
+   chmod(d || "/a.txt", "u+x") & chmod(d || "/a.txt", "g-r")
+   write("mode ", stat(d || "/a.txt").mode)
+   hardlink(d || "/a.txt", d || "/b.txt") | stop("hardlink")
+   write("nlink ", stat(d || "/a.txt").nlink)
+   truncate(d || "/a.txt", 5)
+   write("truncated ", stat(d || "/a.txt").size)
+   utime(d || "/a.txt", 1000000000, 1000000000)
+   write("mtime ", stat(d || "/a.txt").mtime)
+   old := chdir()
+   write(chdir(d) == old || "/" || d & "chdir ok")
+   L := []
+   f := open(".")
+   while put(L, read(f))
+   close(f)
+   every s := !sort(L) do if s ~== "." & s ~== ".." then writes(s, " ")
+   write()
+   chdir(old)
+   remove(d || "/a.txt"); remove(d || "/b.txt"); remove(d || "/link")
+   rmdir(d) | stop("rmdir failed")
+   write("cleaned up")
+
+   # umask
+   old := umask("rwxr-xr-x")
+   write("umask ", umask())
+   umask(old)
+
+   # time
+   write(gtime(0))
+   write(*ctime(0))
+   t := gettimeofday()
+   write(type(t), " ", t.sec > 1000000000 & "sec ok", " ", 0 <= t.usec < 1000000 & "usec ok")
+   write(&now >= t.sec & "now ok")
+   r := getrusage()
+   write(type(r), " ", type(r.utime))
+
+   # pipes, fork, wait, signals
+   L := pipe()
+   write(*L, " ", type(L[1]))
+   write(L[2], "through the pipe")
+   flush(L[2])
+   close(L[2])
+   write(read(L[1]))
+   close(L[1])
+
+   if (pid := fork()) = 0 then {
+      exit(3)
+      }
+   write("wait ", wait(pid) ? (tab(upto(' ')) & move(1) & tab(0)))
+   if (pid := fork()) = 0 then {
+      delay(5000)
+      exit(0)
+      }
+   kill(pid, "SIGTERM")
+   write("wait ", wait(pid) ? (tab(upto(' ')) & move(1) & tab(0)))
+
+   trap("SIGUSR1", handler)
+   kill(getpid(), "SIGUSR1")
+   every 1 to 1000
+   delay(10)
+   every 1 to 1000
+   write("trapped ", \got | "nothing")
+   trap("SIGUSR1")
+
+   L := filepair()
+   write(L[1], "pair message")
+   write(read(L[2]))
+   write(syswrite(L[2], "raw\n"))
+   write(ready(L[1]))
+   close(L[1]); close(L[2])
+
+   write(gethost("localhost").name)
+   write(getserv("http", "tcp").port)
+   write(crypt("secret", "ab"))
+   write(atanh(0.5))
+end

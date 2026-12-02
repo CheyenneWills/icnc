@@ -1,0 +1,16 @@
+0
+1
+-1
+Ann 31 1.65 row Ann
+Bob 42 1.8 row Bob
+Cy &null &null row Cy
+no more rows
+Bob
+table people TABLE
+column name varchar(40) 1
+column age INTEGER 1
+column height REAL 1
+key name 1
+SQLite minidrv.so testdb N
+bad sql fails
+unknown DSN fails
