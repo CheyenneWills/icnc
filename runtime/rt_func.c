@@ -123,6 +123,8 @@ rt_exitstatus(int st, word other)
 extern int rt_special_readline(File *f, Desc *out);
 #define SPECIAL_IN (Fs_Window | Fs_Dbm | Fs_Messaging | Fs_ODBC)
 
+static char *str_grow(char *old, size_t used, size_t cap);
+
 int
 file_readline(File *f, Desc *out)
 {
@@ -136,31 +138,57 @@ file_readline(File *f, Desc *out)
     if (f->status & SPECIAL_IN) {
         return rt_special_readline(f, out);
     }
-    size_t cap = 128, n = 0;
-    char *buf = rt_str_alloc(cap);
-    int c, untrans = f->status & Fs_Untrans;
-    while ((c = getc(f->fp)) != EOF && c != '\n') {
-        if (c == '\r' && !untrans) {
-            /* translated mode: \r\n and lone \r also end a line */
-            int d = getc(f->fp);
-            if (d != '\n' && d != EOF) {
-                ungetc(d, f->fp);
-            }
-            break;
-        }
-        if (n + 1 >= cap) {
-            char *nb = rt_str_alloc(cap * 2);
-            memcpy(nb, buf, n);
-            buf = nb;
-            cap *= 2;
-        }
-        buf[n++] = (char)c;
-    }
-    if (c == EOF && n == 0) {
+    char *buf;
+    size_t n;
+    if (!rt_read_line(f->fp, f->status & Fs_Untrans, str_grow, &buf, &n)) {
         return 0;
     }
     *out = mkstr(buf, (word)n);
     return 1;
+}
+
+/* a line buffer's growth in string memory: a new buffer, the line so far
+ * copied (the old one is garbage) */
+static char *
+str_grow(char *old, size_t used, size_t cap)
+{
+    char *nb = rt_str_alloc(cap);
+    if (used > 0) {
+        memcpy(nb, old, used);
+    }
+    return nb;
+}
+
+/*
+ * Read a line from fp into a buffer that grow makes (grow(NULL, 0, cap)
+ * for the first one, then grow(old, used, cap) to enlarge it): its bytes
+ * in *buf and *len, without the line end; 0 at end of file.  In
+ * translated mode \r\n and a lone \r also end a line.  Used by read()
+ * directly (string memory) and by the helper threads (malloc, rt_helper.c).
+ */
+int
+rt_read_line(FILE *fp, int untrans, char *(*grow)(char *, size_t, size_t), char **buf, size_t *len)
+{
+    size_t cap = 128, n = 0;
+    char *b = grow(NULL, 0, cap);
+    int c;
+    while ((c = getc(fp)) != EOF && c != '\n') {
+        if (c == '\r' && !untrans) {
+            int d = getc(fp);
+            if (d != '\n' && d != EOF) {
+                ungetc(d, fp);
+            }
+            break;
+        }
+        if (n + 1 >= cap) {
+            b = grow(b, n, cap * 2);
+            cap *= 2;
+        }
+        b[n++] = (char)c;
+    }
+    *buf = b;
+    *len = n;
+    return !(c == EOF && n == 0);
 }
 
 /* a fresh copy of shared object path, for load() of a program that is

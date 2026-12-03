@@ -152,7 +152,10 @@ procedure main(argv)
     exists(rt) | fatal("no runtime " || rt)
     check_version()
     sh(cc || " -O" || opt_O || " -flto -Wno-override-module " || q(llpath) || " " ||
-       q(rt) || " -rdynamic -lgmp -lm -lcrypt -ldl -llmdb -o " || q(outname)) | fatal("link failed")
+       q(rt) || " -rdynamic -lgmp -lm -lcrypt -ldl -llmdb" ||
+       # [build] THREADS (runtime/Makefile): the helper threads' library
+       (if ICNC_THREADS == "yes" then " -lpthread" else "") ||
+       " -o " || q(outname)) | fatal("link failed")
     cleanup(0)
 end
 
@@ -165,6 +168,14 @@ procedure check_version()
         if \v ~== ICNC_VERSION then
             write(&errout, "icnc: warning: the runtime in ", home, " is version ", v,
                   ", but icnc is version ", ICNC_VERSION)
+    }
+    # the runtime's helper threads need their library linked
+    if f := open(home || "/threads") then {
+        v := read(f)
+        close(f)
+        if \v ~== ICNC_THREADS then
+            write(&errout, "icnc: warning: the runtime in ", home, " was built with THREADS=", v,
+                  ", but icnc with THREADS=", ICNC_THREADS, " (rebuild both with the same THREADS)")
     }
     # &error's jumps must be made the same way on both sides
     if f := open(home || "/errjump") then {

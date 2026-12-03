@@ -273,7 +273,9 @@ enum { Fs_Read = 01,
        Fs_Udp = 040000,
        Fs_Dbm = 0100000,
        Fs_Messaging = 0200000,
-       Fs_ODBC = 0400000 };
+       Fs_ODBC = 0400000,
+       Fs_IoChecked = 01000000, /* rt_io_mayblock has looked at the file */
+       Fs_IoBlocks = 02000000 };  /* ... and reads of it may block */
 File *rt_file_new(FILE *fp, Desc name, int status);
 /* conversions keep these names free for icall.h's external C API */
 #define cnv_int rt_cnv_int
@@ -434,6 +436,14 @@ enum { GK_Free = 0,
 void *rt_alloc_block(size_t n);   /* starts with a title word */
 void *rt_alloc_atomic(size_t n);  /* no pointers */
 void *rt_str_alloc(size_t n);     /* string bytes (rt_str.ticn) */
+int rt_read_line(FILE *fp, int untrans, char *(*grow)(char *, size_t, size_t), char **buf, size_t *len);
+/* helper threads (rt_helper.c) */
+int rt_io_mayblock(File *f);
+int rt_io_submit(int op, File *f, word n, void *thread);
+void rt_io_poll(void);
+int rt_io_pending(void);
+void rt_io_wait(word ms);
+void rt_io_quiesce(FILE *fp);
 void *rt_alloc_descs(size_t n);   /* array of Desc */
 void *rt_alloc_ptrs(size_t n);    /* array of pointers to objects */
 void *rt_alloc_actrecs(size_t n); /* array of ActRec */

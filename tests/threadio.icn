@@ -1,0 +1,53 @@
+# threadio.icn -- a thread waiting to read a slow pipe must not stop the
+# others (helper threads, doc/threads.md): the main thread's speed while a
+# reader waits is compared with its speed alone.  read() and reads().
+global done, lines, got
+
+procedure reader()
+    local p, s
+    p := open("sh -c 'sleep 1; echo hello; sleep 1; echo world'", "p")
+    while s := read(p) do put(lines, s)
+    close(p)
+    done := 1
+end
+
+procedure byteader()
+    local p
+    p := open("sh -c 'sleep 1; printf abcdefgh'", "p")
+    got := reads(p, 3) || "|" || reads(p, 10)
+    close(p)
+end
+
+procedure main()
+    local t, w0, n, alone, rate
+    lines := []
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+
+    t := spawn(create reader())
+    n := 0
+    w0 := msnow()
+    until \done do { n +:= 1; every 1 to 200 }
+    rate := n / real(msnow() - w0)
+    wait(t)
+    every writes(!lines, " ")
+    write()
+    write("read: kept computing while the reader waited: ", if rate > alone / 4 then "yes" else "no")
+
+    t := spawn(create byteader())
+    n := 0
+    w0 := msnow()
+    until \got do { n +:= 1; every 1 to 200 }
+    rate := n / real(msnow() - w0)
+    wait(t)
+    write(got)
+    write("reads: kept computing while the reader waited: ", if rate > alone / 4 then "yes" else "no")
+end
+
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

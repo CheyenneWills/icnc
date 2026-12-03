@@ -18,3 +18,7 @@ UNICON_HOME = /path/to/unicon
 # code: builtin (LLVM's intrinsics; fast, x86-64 only), libc (the C
 # library's _setjmp/_longjmp; portable) or auto (builtin on x86-64, else libc)
 # ERRJUMP = auto
+
+# Helper threads for blocking reads (doc/threads.md): yes, no or auto (yes if
+# <pthread.h> is found)
+# THREADS = auto

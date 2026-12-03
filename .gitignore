@@ -34,3 +34,5 @@ __pycache__/
 /runtime/errjump
 /runtime/errjump.h
 /runtime/ids.h
+/runtime/threads
+/runtime/threads.h

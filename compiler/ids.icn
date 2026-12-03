@@ -93,3 +93,7 @@ $define KW_X                    11
 $define KW_Y                    12
 $define KW_Row                  13
 $define KW_Col                  14
+
+# reads handed to helper threads (runtime/rt_helper.c, doc/threads.md)
+$define IO_LINE                 1       # read()
+$define IO_READS                2       # reads(f, n)

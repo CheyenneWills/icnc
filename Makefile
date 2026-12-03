@@ -51,9 +51,14 @@ runtime/version: FORCE
 runtime/errjump: FORCE
 	$(MAKE) -s -C runtime errjump
 
-compiler/version.icn: runtime/version runtime/errjump
+# helper threads (runtime/Makefile, THREADS)
+runtime/threads: FORCE
+	$(MAKE) -s -C runtime threads
+
+compiler/version.icn: runtime/version runtime/errjump runtime/threads
 	{ echo "\$$define ICNC_VERSION \"$$(cat runtime/version)\""; \
-	  echo "\$$define ICNC_ERRJUMP \"$$(cat runtime/errjump)\""; } > $@
+	  echo "\$$define ICNC_ERRJUMP \"$$(cat runtime/errjump)\""; \
+	  echo "\$$define ICNC_THREADS \"$$(cat runtime/threads)\""; } > $@
 
 bin/icnc-boot: compiler/icnc.icn compiler/sysgen.icn compiler/ids.icn compiler/version.icn
 	mkdir -p bin
@@ -91,7 +96,7 @@ DOCDIR ?= $(PREFIX)/share/doc/icnc
 install: bin/icnc runtime/icnc.conf
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DOCDIR)"
 	install -m 755 bin/icnc "$(DESTDIR)$(BINDIR)/icnc"
-	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version runtime/errjump "$(DESTDIR)$(LIBDIR)/"
+	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version runtime/errjump runtime/threads "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 runtime/icnc.conf "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 README.md LICENSE HISTORY.md MAINTAINING.md "$(DESTDIR)$(DOCDIR)/"
 

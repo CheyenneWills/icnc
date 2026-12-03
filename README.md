@@ -102,6 +102,7 @@ with a reference Icon and Unicon.  Say which ones in `config.mk` (copy
 | `UNICON_HOME` | Unicon: likewise, with `bin/unicon`, `bin/icont` and `bin/iconx` |
 | `ICON_TESTS`, `UNICON_TESTS` | the test suites (`tests/general`), when they are not under the homes above |
 | `ICON_IPL` | Arizona Icon's library (`ipl`), likewise |
+| `THREADS` | helper threads for blocking reads (`doc/threads.md`): `yes`, `no` (every call made directly, as before) or `auto` (the default: `yes` if `pthread.h` is found) |
 | `ERRJUMP` | how `&error` converts an error to failure: `builtin` (LLVM's intrinsics, x86-64 only), `libc` (portable) or `auto` (the default: `builtin` on x86-64, `libc` elsewhere) |
 
 Unset, the tools on `PATH` are used.  The bootstrap uses `ICON_HOME`'s
@@ -233,7 +234,10 @@ error conversion, `display`, and the graphics facilities.  From Unicon:
 
 * **Threads are green threads**: they run concurrently but not in
   parallel (the runtime switches between them at safe points, and every
-  10ms of CPU time).  A blocking system call blocks every thread.
+  10ms of CPU time).  `read` and `reads` of pipes, sockets and terminals
+  are handed to helper threads, so a thread waiting for input does not
+  stop the others (`doc/threads.md`); other blocking system calls still
+  block every thread.
 * **Deep recursion** never overflows a stack; it uses memory until the
   program runs out.
 * **Set and table iteration order** differs from Icon's (the language
@@ -314,6 +318,7 @@ Ryzen 9 9950X, the geometric mean over 15 programs:
 | `compiler/sysgen.icn` | the typed-Icon code generator (`icnc -sys`) |
 | `doc/internals.md` | how icnc works inside: values, frames, compiled code, memory |
 | `doc/string-memory.md` | how strings are stored (`runtime/rt_str.ticn`) |
+| `doc/threads.md` | helper threads for blocking system calls (`runtime/rt_helper.c`) |
 | `compiler/ids.icn` | numbers the compiler and runtime share (keyword ids, dialects); `runtime/ids.h` is made from it |
 | `runtime/*.ticn` | the runtime in typed Icon (`.ticn`, "typed icn") (`rt_types.ticn` holds the shared declarations) |
 | `runtime/*.c`, `rt.h` | the runtime's interfaces to the system and to C libraries |

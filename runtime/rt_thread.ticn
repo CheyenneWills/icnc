@@ -31,6 +31,7 @@ $define W_Join  3           # a thread to finish (wval)
 $define W_Recv  4           # a message on the queue wq
 $define W_Send  5           # room on the queue wq for wval
 $define W_Delay 6           # a deadline
+$define W_Io    7           # a read handed to a helper thread (rt_helper.c)
 
 $define QLIMIT 1024         # default inbox and outbox limits
 
@@ -62,6 +63,14 @@ external rt_add_marker(Marker)
 external mark_desc(*Desc)
 external mark_ptr(*byte)
 external rt_timeslice(int32)
+external rt_io_mayblock(*File) : int32  # helper threads (rt_helper.c)
+external rt_io_submit(int32, *File, word, *CoExpr) : int32
+external rt_io_poll()
+external rt_io_pending() : int32
+external rt_io_wait(word)
+external rt_io_ready : int32
+external rt_strdup(*byte, word) : Desc
+external k_errno : word
 external rt_setprog(*Prog)
 external rt_posix_wait(*Desc, int32, *Desc, *Desc) : int32
 external list_new(word, *Desc) : *List
@@ -191,6 +200,7 @@ end
 procedure .schedule() : *Frame
     local t:*CoExpr, now:word, first:word, ts:Timespec
     repeat {
+        if rt_io_ready ~= 0 then rt_io_poll()     # reads finished by helpers
         now := now_ms()
         first := wake_expired(now)
         if \(t := dequeue()) then {
@@ -201,6 +211,11 @@ procedure .schedule() : *Frame
             k_pos := t.tpos
             k_level := t.tlevel
             return k_current.cur
+        }
+        if rt_io_pending() > 0 then {
+            # wait for a helper's read, or the next deadline
+            if first = 0 then rt_io_wait(-1) else rt_io_wait(first - now)
+            next
         }
         if first = 0 then rt_fatal("deadlock: every thread is blocked")
         ts.sec := (first - now) / 1000
@@ -221,6 +236,37 @@ procedure .wake(t:*CoExpr, sig:word, v:*Desc)
     enqueue(t)
 end
 
+#---------------------------------------------------------------------------
+# Reads handed to helper threads (rt_helper.c, doc/threads.md).
+#---------------------------------------------------------------------------
+
+# read() or reads() of f, op IO_LINE or IO_READS (n bytes): hand it to a
+# helper and make the running thread wait for it (the built-in then
+# returns S_Block), if the program has threads, no runtime code is
+# suspended on the native stack, and the read may block for long; 0 to
+# read directly
+procedure .rt_io_handoff(op:int32, f:*File, n:word, res:*Desc) : int32
+    if /curthread | rt_ncallproc ~= 0 then return 0
+    if rt_io_mayblock(f) = 0 then return 0
+    if rt_io_submit(op, f, n, curthread) = 0 then return 0
+    curthread.wkind := W_Io
+    curthread.wdest := res
+    return 1
+end
+
+# a helper finished thread t's read (called by rt_io_poll on the main
+# thread): its result becomes a string here
+procedure .rt_io_finish(t:*CoExpr, ok:int32, buf:*byte, len:word, err:int32)
+    local d:Desc
+    if ok ~= 0 then {
+        d := rt_strdup(buf, len)
+        wake(t, S_Ret, d)
+    } else {
+        if err ~= 0 then k_errno := err
+        wake(t, S_Fail, &null)
+    }
+end
+
 # the running thread blocks in f (to continue at k); the wait is already
 # described in its fields
 procedure .rt_block(f:*Frame, k:word) : *Frame
@@ -234,6 +280,7 @@ end
 # run if the time slice is over; &null to continue in f
 procedure .rt_safepoint(f:*Frame, k:int32) : *Frame
     rt_gc_pending := 0
+    if rt_io_ready ~= 0 then rt_io_poll()         # reads finished by helpers
     if rt_gc_needed() ~= 0 then rt_gc_collect(f)
     else if rt_sigpending ~= 0 then rt_dispatch_signals()
     if rt_preempt ~= 0 then {

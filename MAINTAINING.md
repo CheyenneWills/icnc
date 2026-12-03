@@ -29,6 +29,7 @@ language, so most work will follow Unicon.  Both are handled the same way.
 3. **Never edit generated files**: `runtime/builtins.def`,
    `runtime/builtins.inc`, `runtime/dialect.inc`, `runtime/version`,
    `runtime/version.h`, `runtime/errjump`, `runtime/errjump.h`,
+   `runtime/threads`, `runtime/threads.h`,
    `runtime/ids.h` and `compiler/version.icn` are rebuilt by the
    Makefiles.  Change their sources instead.  The version comes from git;
    to release one, tag the commit (`git tag -a v0.02`).
@@ -267,6 +268,7 @@ ICNC_GCTHRESHOLD=3000`.
 | `&errortext` differs | error messages | 4.6 |
 | a crash or wrong value only under `ICNC_GCTHRESHOLD` | a value not visible to the collector in new runtime code | the GC rules at the top of `runtime/rt_gc.ticn` |
 | a wrong string only under `ICNC_STRCOMPACT=1` | a raw pointer into string bytes kept where compaction cannot move it | the rule in section 4.9 |
+| `threadio` fails, saying "no" | the runtime was built with `THREADS=no` (no helper threads) | expected there; `doc/threads.md` |
 | `SKIP name (icont)` in `tests/suite.sh` | the test is in Unicon syntax; the runner translates the suite with `icont` | not a failure |
 
 To see a behavior, write a few lines that show it, run them under the

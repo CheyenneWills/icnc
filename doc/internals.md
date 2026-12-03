@@ -205,6 +205,12 @@ points only in programs that start threads.  No thread switch happens
 while runtime code is suspended on the native stack (`rt_ncallproc`, see
 below).
 
+**Helper threads** (`runtime/rt_helper.c`, `doc/threads.md`): with
+`THREADS=yes`, a green thread's `read` or `reads` of a pipe, socket or
+terminal is performed by an operating-system thread while the green
+thread waits (`W_Io`); helpers work only on C data, and the main thread
+turns their results into Icon values at a safe point.
+
 **Calling Icon from the runtime** (`rt_callproc`, used by pattern matching
 and signal handlers) runs a nested transfer loop on the native stack,
 below the runtime code that called it, and counts itself in

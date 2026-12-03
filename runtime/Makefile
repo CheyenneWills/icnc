@@ -9,14 +9,14 @@ ifeq ($(origin CC),default)
 CC      = clang
 endif
 CFLAGS  = -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O2 -flto -Wall -Wextra -Wno-unused-parameter
-SRCS    = rt_func.c rt_func2.c rt_posix.c rt_special.c rt_dbm.c rt_msg.c rt_odbc.c rt_window.c
+SRCS    = rt_func.c rt_func2.c rt_posix.c rt_special.c rt_dbm.c rt_msg.c rt_odbc.c rt_window.c rt_helper.c
 BCS     = $(SRCS:.c=.bc)
 # modules written in typed Icon (.ticn files, compiled by icnc -sys; see compiler/sysgen.icn)
 ISRCS   = rt_table.ticn rt_list.ticn rt_gc.ticn rt_arith.ticn rt_struct.ticn rt_value.ticn rt_proc.ticn rt_fn.ticn rt_image.ticn rt_fn2.ticn rt_pattern.ticn rt_reflect.ticn rt_big.ticn rt_extern.ticn rt_main.ticn rt_io.ticn rt_keyword.ticn rt_builtin.ticn rt_color.ticn rt_thread.ticn rt_load.ticn rt_str.ticn
 .PRECIOUS: %.ll
 IBCS    = $(ISRCS:.ticn=.bc)
 ICNC_SYS = ../bin/icnc-boot
-HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h ids.h
+HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h ids.h threads.h
 
 
 # icnc's version (../version.sh), rewritten only when it changes: built
@@ -49,10 +49,26 @@ ids.h: ../compiler/ids.icn
 	(echo "/* generated from compiler/ids.icn by runtime/Makefile: do not edit */"; \
 	 sed -n 's/^\$$define[ \t]*\([A-Za-z_0-9]*\)[ \t]*\(-*[0-9][0-9]*\).*/#define \1 (\2)/p' ../compiler/ids.icn) > $@
 
+# helper threads (rt_helper.c, doc/threads.md): yes uses POSIX threads to
+# take blocking system calls off the green threads; no keeps every call on
+# the one thread.  auto: yes if <pthread.h> is there.  Remembered (threads)
+# like ERRJUMP; THREADS=auto chooses again.
+THREADS ?= $(or $(shell cat threads 2>/dev/null),auto)
+threads: FORCE
+	@case "$(THREADS)" in \
+	   auto) if echo '#include <pthread.h>' | $(CC) -E -x c - > /dev/null 2>&1; then v=yes; else v=no; fi ;; \
+	   yes | no) v=$(THREADS) ;; \
+	   *) echo "THREADS must be auto, yes or no" >&2; exit 1 ;; \
+	esac; \
+	echo $$v > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+
+threads.h: threads
+	if [ "$$(cat threads)" = yes ]; then echo "#define ICNC_THREADS 1" > $@; else echo "/* no helper threads */" > $@; fi
+
 errjump.h: errjump
 	echo "#define ICNC_ERRJUMP_$$(tr a-z A-Z < errjump) 1" > $@
 
-librt.bc: version errjump $(BCS) $(IBCS)
+librt.bc: version errjump threads $(BCS) $(IBCS)
 	llvm-link $(BCS) $(IBCS) -o $@
 
 %.ll: %.ticn rt_types.ticn ../compiler/ids.icn $(ICNC_SYS)
@@ -101,7 +117,7 @@ dialect.inc: probe/probe.icn probe/dialect.default builtins.def dialect.home $(i
 rt_builtin.ll: builtins.inc dialect.inc
 
 clean:
-	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h ids.h dialect.home
+	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h threads threads.h ids.h dialect.home
 
 FORCE:
 .PHONY: clean FORCE
