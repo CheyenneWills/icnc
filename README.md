@@ -312,6 +312,7 @@ Ryzen 9 9950X, the geometric mean over 15 programs:
 |---|---|
 | `compiler/icnc.icn` | the compiler: ucode to LLVM IR, and the driver |
 | `compiler/sysgen.icn` | the typed-Icon code generator (`icnc -sys`) |
+| `doc/internals.md` | how icnc works inside: values, frames, compiled code, memory |
 | `doc/string-memory.md` | how strings are stored (`runtime/rt_str.ticn`) |
 | `compiler/ids.icn` | numbers the compiler and runtime share (keyword ids, dialects); `runtime/ids.h` is made from it |
 | `runtime/*.ticn` | the runtime in typed Icon (`.ticn`, "typed icn") (`rt_types.ticn` holds the shared declarations) |

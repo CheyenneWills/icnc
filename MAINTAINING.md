@@ -4,7 +4,7 @@ These instructions are for whoever updates icnc when Icon or Unicon
 changes, a person or an AI agent.  They say where icnc depends on the two
 languages, how to find out what a new release changed, and where in the
 code each kind of change is handled.  Read `README.md` first for what icnc
-is and how it is built.
+is and how it is built, and `doc/internals.md` for how it works inside.
 
 Arizona Icon 9.5 is feature-frozen: its maintenance has stopped changing the
 language, so most work will follow Unicon.  Both are handled the same way.
