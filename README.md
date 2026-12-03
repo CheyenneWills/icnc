@@ -245,6 +245,12 @@ error conversion, `display`, and the graphics facilities.  From Unicon:
   suspension, resumption) and the program's exit; `event()` and the events
   of built-in functions and lines are not implemented.  A program to be
   loaded is compiled with `icnc -shared`.
+* **Storage**: there is no static region, and the string and block
+  regions grow as needed rather than having fixed sizes, so `&regions`
+  gives Icon 9.5's configured sizes (`STRSIZE`, `BLKSIZE`, 500000) under
+  Icon semantics and the actual sizes with `-unicon`.  `icncstats()`
+  (programs can test `$ifdef _ICNC`) gives the allocator's own figures;
+  `doc/string-memory.md` describes how strings are stored.
 * Not implemented: audio, OpenCL, `&pick`; assigning an integer to an
   element of a real `array()` keeps it an integer.
 
@@ -305,6 +311,7 @@ Ryzen 9 9950X, the geometric mean over 15 programs:
 |---|---|
 | `compiler/icnc.icn` | the compiler: ucode to LLVM IR, and the driver |
 | `compiler/sysgen.icn` | the typed-Icon code generator (`icnc -sys`) |
+| `doc/string-memory.md` | how strings are stored (`runtime/rt_str.ticn`) |
 | `compiler/ids.icn` | numbers the compiler and runtime share (keyword ids, dialects); `runtime/ids.h` is made from it |
 | `runtime/*.ticn` | the runtime in typed Icon (`.ticn`, "typed icn") (`rt_types.ticn` holds the shared declarations) |
 | `runtime/*.c`, `rt.h` | the runtime's interfaces to the system and to C libraries |
@@ -332,6 +339,7 @@ Runtime files that both dialects use:
 | `rt_main.ticn` | startup, errors, tracing, signals, `display` |
 | `rt_proc.ticn` | frames, calls, generators, co-expressions |
 | `rt_gc.ticn` | the garbage collector and allocator |
+| `rt_str.ticn` | string memory (`doc/string-memory.md`) |
 | `rt_value.ticn` | variables, conversions, comparison, hashing |
 | `rt_arith.ticn`, `rt_struct.ticn` | operators, subscripts, generators |
 | `rt_list.ticn`, `rt_table.ticn` | lists, sets and tables |

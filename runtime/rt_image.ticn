@@ -5,6 +5,7 @@
 
 $include "rt_types.ticn"
 
+external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
 external rt_window_image(*Desc) : Desc
 
 $define T_Null 0
@@ -55,7 +56,7 @@ procedure .bputn(b:*Buf, s:*byte, n:word)
     local nc:word, np:*byte
     if b.n + n > b.cap then {
         nc := (b.cap + n) * 2 + 16
-        np := rt_alloc_atomic(nc)
+        np := rt_str_alloc(nc)
         if b.n > 0 then memcpy(np, b.p, b.n)
         b.p := np
         b.cap := nc

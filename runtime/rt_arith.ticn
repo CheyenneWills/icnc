@@ -17,11 +17,12 @@ $define BIG_DIV   3
 $define BIG_MOD   4
 
 external fmod(double, double) : double
-external rt_cat_reset()
+external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
+external rt_str_extend(*byte, uword, uword) : int32
+external rt_str_same(*byte, *byte) : int32
 external pattern_cat(*Desc, *Desc, *Desc)
 $define D_Pattern 16rB000000000000023
 
-global cat_end:*byte, cat_limit:*byte     # the last concatenation's buffer
 global cat_spans:word, cat_inplace:word, cat_copies:word, cat_copied:word   # icncstats()
 
 #---------------------------------------------------------------------------
@@ -297,13 +298,9 @@ end
 # Concatenation.
 #---------------------------------------------------------------------------
 
-procedure .rt_cat_reset()          # called by the collector
-    cat_end := &null
-    cat_limit := &null
-end
 
 procedure .op_cat(res:*Desc, a:*Desc, b:*Desc) : int32
-    local av:Desc, bv:Desc, x:Desc, y:Desc, n:word, cap:uword, p:*byte, xend:*byte
+    local av:Desc, bv:Desc, x:Desc, y:Desc, n:word, p:*byte
     deref(a, av)
     deref(b, bv)
     if av.dw = D_Pattern | bv.dw = D_Pattern then {    # Unicon: pattern concatenation
@@ -321,28 +318,28 @@ procedure .op_cat(res:*Desc, a:*Desc, b:*Desc) : int32
         return S_Ret
     }
     n := x.dw + y.dw
-    # Icon's trick: if x ends where the last concatenation result ended and
-    # that buffer has room, append in place (nothing else can refer to the
-    # bytes beyond the end of x)
+    # x and y adjacent in the same area or block: the result spans both
     p := x.v
-    xend := p + x.dw
-    if \cat_end & xend = cat_end & cat_end + y.dw <= cat_limit then {
-        memcpy(cat_end, y.v, y.dw)
-        cat_end +:= y.dw
+    if p + x.dw = y.v & rt_str_same(x.v, y.v) ~= 0 then {
+        cat_spans +:= 1
+        res.dw := n
+        res.v := x.v
+        return S_Ret
+    }
+    # x ends where its area's free space begins: append in place (doc/
+    # string-memory.md: nothing was allocated after x)
+    if rt_str_extend(x.v, x.dw, y.dw) ~= 0 then {
+        memcpy(p + x.dw, y.v, y.dw)
         cat_inplace +:= 1
         res.dw := n
         res.v := x.v
         return S_Ret
     }
-    # leave headroom so repeated s ||:= t is amortized linear
-    cap := n + n / 2 + 16
-    p := rt_alloc_atomic(cap)
+    p := rt_str_alloc(n)
     memcpy(p, x.v, x.dw)
     memcpy(p + x.dw, y.v, y.dw)
     cat_copies +:= 1
     cat_copied +:= n
-    cat_end := p + n
-    cat_limit := p + cap
     res.dw := n
     res.v := p
     return S_Ret

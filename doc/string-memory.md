@@ -1,6 +1,9 @@
 # String memory: design plan
 
-Status: proposal for discussion; nothing here is implemented yet.
+Status: stages 1 to 3 are implemented (`runtime/rt_str.ticn`, with the
+hooks in `rt_gc.ticn` and `op_cat` in `rt_arith.ticn`); the pointer audit
+and compaction (stages 4 and 5) are not.  Section 11 lists what the
+implementation settled that this plan left open.
 
 ## 1. Why
 
@@ -202,3 +205,28 @@ benchmarks, and tests of its own) before the next.
 5. **Compaction**, with its threshold and `collect(2)`.
 6. **Tuning**: tier boundaries, area sizes, thresholds, from the counters
    and benchmarks.
+
+## 11. As implemented (stages 1 to 3)
+
+- One mark bitmap per area; no allocation bitmap (sections 4 and 6).
+- Strings are allocated byte by byte at the bump pointer; requests are not
+  rounded to granules.  `rt_strbuf` (and so `rt_strdup`, `alcstr` and the
+  C runtime's strings) allocates one byte more for a NUL, which C callers
+  use at once; it is not kept alive by the descriptor.
+- What allocates in string memory: concatenation, `rt_strbuf`, the
+  buffers of `image` and the pattern formatter, `reads`, and the C line
+  reader.  Other atomic data (large-integer limbs, external values, cset
+  blocks, argument vectors) stays in the general heap, and its bytes now
+  count as block allocation in `&allocated`.
+- A descriptor whose bytes are not in string memory is marked through the
+  general heap's page map as before (literals in the program, and any
+  string still built in the general heap).
+- Keywords: `&collections` counts collections by the region whose
+  allocation made them due, or that `collect` named; `&storage` gives the
+  string bytes in use; `&allocated` the string and block bytes allocated.
+  `&regions` gives the real sizes under `-unicon`; under Icon semantics it
+  gives Icon 9.5's configured region sizes (`STRSIZE`, `BLKSIZE`, default
+  500000), which Arizona Icon's tests expect, since icnc's regions have no
+  fixed size.
+- `ICNC_GCSTATS=1` adds the live string bytes, the areas, their free space
+  and gaps, and the large strings to its line per collection.

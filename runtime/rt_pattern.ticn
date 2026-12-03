@@ -90,6 +90,7 @@ record .MBuf(p:*byte, n:word, cap:word)
 
 signature .MarkDesc(*Desc)
 
+external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
 external rt_add_marker(*byte)
 external rt_strbuf(word) : *byte
 external rt_strdup(*byte, word) : Desc
@@ -475,7 +476,7 @@ procedure .mbputn(b:*MBuf, s:*byte, n:word)
     local nc:word, np:*byte
     if b.n + n > b.cap then {
         nc := (b.cap + n) * 2 + 16
-        np := rt_alloc_atomic(nc)
+        np := rt_str_alloc(nc)
         if b.n > 0 then memcpy(np, b.p, b.n)
         b.p := np
         b.cap := nc

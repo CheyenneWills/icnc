@@ -122,7 +122,7 @@ file_readline(File *f, Desc *out)
         return rt_special_readline(f, out);
     }
     size_t cap = 128, n = 0;
-    char *buf = rt_alloc_atomic(cap);
+    char *buf = rt_str_alloc(cap);
     int c, untrans = f->status & Fs_Untrans;
     while ((c = getc(f->fp)) != EOF && c != '\n') {
         if (c == '\r' && !untrans) {
@@ -134,7 +134,7 @@ file_readline(File *f, Desc *out)
             break;
         }
         if (n + 1 >= cap) {
-            char *nb = rt_alloc_atomic(cap * 2);
+            char *nb = rt_str_alloc(cap * 2);
             memcpy(nb, buf, n);
             buf = nb;
             cap *= 2;

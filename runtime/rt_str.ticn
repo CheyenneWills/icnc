@@ -1,0 +1,480 @@
+#
+# rt_str.ticn -- string memory, in typed Icon (see compiler/sysgen.icn and
+# doc/string-memory.md).
+#
+# String bytes live apart from the general heap:
+#
+#    small areas (1 MB)    requests up to SMALL_MAX bytes, 8-byte granules
+#    medium areas (4 MB)   requests up to LARGE_MIN bytes, 64-byte granules
+#    large blocks          bigger requests, a malloc'd block each
+#
+# An area is a header, a mark bitmap (one bit per granule) and the string
+# bytes.  Strings are placed byte by byte at a bump pointer that moves
+# through the area's free gaps; the granule only sets how precisely memory
+# is marked and freed.  Marking a string descriptor sets the bits of the
+# granules its bytes cover, so a substring keeps only its own bytes alive;
+# at sweep the unmarked granules are free, and their runs are the next
+# gaps.  Nothing moves (compaction is a later stage).
+#
+# Concatenation (op_cat, rt_arith.ticn) uses two facts this module answers:
+# whether two strings are in the same area or block (so that a span over
+# both is marked as one), and whether a string ends exactly at its area's
+# bump pointer or its block's used end (so it can grow in place, nothing
+# having been allocated after it).
+#
+# Descriptors whose bytes are elsewhere (literals, buffers from the
+# general heap) are marked by rt_gc.ticn as before.
+#
+
+$include "rt_types.ticn"
+
+$define SMALL_MAX       1024
+$define LARGE_MIN       262144
+$define AREA_SHIFT      20              # the area map's keys: address / 1 MB
+
+# an area; marks is right after the header, the bytes after the bitmap
+record .SArea(base:*byte, data:*byte, top:*byte, bump:*byte, limit:*byte, gshift:word, marks:*uword, nbits:uword, gaps:*uword, ngaps:word, gcap:word, gapi:word, nxt:*SArea, tier:word)
+record .STier(gshift:word, size:uword, areas:*SArea, cur:*SArea, nareas:word)
+# a large block; its bytes follow the header
+record .SBig(cap:uword, used:uword, mark:word, pad:word)
+
+external aligned_alloc(uword, uword) : *byte
+external malloc(uword) : *byte
+external realloc(*byte, uword) : *byte
+external free(*byte)
+external pmap_put(*PMap, uword, *byte)
+external pmap_get(*PMap, uword) : *byte
+external pmap_del(*PMap, uword)
+external bytes_since_gc : uword          # the collector's accounting (rt_gc.ticn)
+external gc_threshold : uword
+external rt_gc_pending : int32
+external rt_alloc_str : uword
+external heap_bytes : uword
+external gc_cause : word                 # 2 string, 3 block: what made a collection due
+
+global stiers:[2]STier, strmap:PMap, str_ready:word
+global bigs:**SBig, nbigs:word, cbigs:word
+# figures for icncstats(), as of the last sweep where it says so
+global str_nareas:word, str_area_bytes:uword, str_free_bytes:uword, str_ngaps:word
+global str_maxgap:uword, str_nbigs:word, str_big_bytes:uword, str_live_bytes:uword
+
+private str_init, account, new_area, free_area, take_gap, next_room, area_of, big_of
+private big_alloc, setbits, sweep_area
+
+procedure .str_init()
+    stiers[0].gshift := 3
+    stiers[0].size := 1048576
+    stiers[1].gshift := 6
+    stiers[1].size := 4194304
+    str_ready := 1
+end
+
+# string bytes allocated: they count towards the next collection
+procedure .account(n:uword)
+    bytes_since_gc +:= n
+    rt_alloc_str +:= n
+    if bytes_since_gc > gc_threshold & rt_gc_pending = 0 then {
+        rt_gc_pending := 1
+        gc_cause := 2
+    }
+end
+
+# the string region's size (&regions)
+procedure .rt_str_region() : uword
+    return str_area_bytes + str_big_bytes
+end
+
+# the string bytes in use (&storage): the areas less the free space not
+# yet allocated from (gaps passed by count as used), and the large
+# strings' bytes
+procedure .rt_str_inuse() : uword
+    local ti:word, a:*SArea, n:uword, gi:word, i:word
+    n := 0
+    every ti := 0 to 1 do {
+        a := stiers[ti].areas
+        while \a do {
+            n +:= (a.top - a.data) - (a.limit - a.bump)
+            every gi := a.gapi to a.ngaps - 1 do n -:= a.gaps[2 * gi + 1] - a.gaps[2 * gi]
+            a := a.nxt
+        }
+    }
+    every i := 0 to nbigs - 1 do n +:= bigs[i].used
+    return n
+end
+
+#---------------------------------------------------------------------------
+# Areas.
+#---------------------------------------------------------------------------
+
+procedure .new_area(t:*STier, ti:word) : *SArea
+    local a:*SArea, b:*byte, hdr:uword, g:uword, k:uword
+    b := aligned_alloc(t.size, t.size)
+    if /b then rt_fatal("out of memory (string area)")
+    a := b
+    a.base := b
+    a.gshift := t.gshift
+    a.tier := ti
+    a.nbits := shift_right(t.size, t.gshift)
+    a.marks := b + sizeof(SArea)
+    memset(a.marks, 0, shift_right(a.nbits, 3))
+    g := shift_left(1, t.gshift)
+    hdr := sizeof(SArea) + shift_right(a.nbits, 3)
+    hdr := iand(hdr + g - 1, icom(g - 1))
+    a.data := b + hdr
+    a.top := b + t.size
+    a.bump := a.data
+    a.limit := a.top
+    a.gaps := &null
+    a.ngaps := 0
+    a.gcap := 0
+    a.gapi := 0
+    a.nxt := t.areas
+    t.areas := a
+    t.nareas +:= 1
+    k := shift_right(b, AREA_SHIFT)
+    while k <= shift_right(a.top - 1, AREA_SHIFT) do {
+        pmap_put(strmap, k, a)
+        k +:= 1
+    }
+    heap_bytes +:= t.size
+    str_nareas +:= 1
+    str_area_bytes +:= t.size
+    return a
+end
+
+procedure .free_area(a:*SArea)
+    local k:uword, sz:uword
+    sz := a.top - a.base
+    k := shift_right(a.base, AREA_SHIFT)
+    while k <= shift_right(a.top - 1, AREA_SHIFT) do {
+        pmap_del(strmap, k)
+        k +:= 1
+    }
+    if \a.gaps then free(a.gaps)
+    heap_bytes -:= sz
+    str_nareas -:= 1
+    str_area_bytes -:= sz
+    free(a.base)
+end
+
+# the area holding byte p, or null
+procedure .area_of(p:*byte) : *SArea
+    local a:*SArea
+    a := pmap_get(strmap, shift_right(p, AREA_SHIFT))
+    if \a & p >= a.data & p < a.top then return a
+    return &null
+end
+
+# the area's next gap with room for n bytes becomes its bump region
+procedure .take_gap(a:*SArea, n:uword) : int32
+    local lo:*byte, hi:*byte
+    while a.gapi < a.ngaps do {
+        lo := a.gaps[2 * a.gapi]
+        hi := a.gaps[2 * a.gapi + 1]
+        a.gapi +:= 1
+        if hi - lo >= n then {
+            a.bump := lo
+            a.limit := hi
+            return 1
+        }
+    }
+    return 0
+end
+
+# an area of tier t with room for n bytes at its bump pointer: the current
+# one's next gap, another area's, or a new area (next fit; gaps passed by
+# are recovered at the next sweep)
+procedure .next_room(t:*STier, ti:word, n:uword) : *SArea
+    local a:*SArea
+    a := t.cur
+    if \a & take_gap(a, n) ~= 0 then return a
+    a := t.areas
+    while \a do {
+        if a ~= t.cur & take_gap(a, n) ~= 0 then {
+            t.cur := a
+            return a
+        }
+        a := a.nxt
+    }
+    a := new_area(t, ti)
+    t.cur := a
+    return a
+end
+
+#---------------------------------------------------------------------------
+# Large blocks, in a table sorted by address.
+#---------------------------------------------------------------------------
+
+procedure .big_alloc(n:uword) : *byte
+    local b:*SBig, cap:uword, i:word, nc:word
+    cap := n + n / 2
+    b := malloc(sizeof(SBig) + cap)
+    if /b then rt_fatal("out of memory (large string)")
+    b.cap := cap
+    b.used := n
+    b.mark := 0
+    if nbigs = cbigs then {
+        nc := cbigs * 2
+        if nc = 0 then nc := 16
+        bigs := realloc(bigs, nc * WordSize)
+        if /bigs then rt_fatal("out of memory (large strings)")
+        cbigs := nc
+    }
+    i := nbigs
+    while i > 0 & bigs[i - 1] > b do {
+        bigs[i] := bigs[i - 1]
+        i -:= 1
+    }
+    bigs[i] := b
+    nbigs +:= 1
+    heap_bytes +:= sizeof(SBig) + cap
+    str_nbigs +:= 1
+    str_big_bytes +:= sizeof(SBig) + cap
+    return b + sizeof(SBig)
+end
+
+# the large block holding byte p, or null
+procedure .big_of(p:*byte) : *SBig
+    local lo:word, hi:word, mid:word, b:*SBig
+    lo := 0
+    hi := nbigs - 1
+    while lo <= hi do {
+        mid := (lo + hi) / 2
+        b := bigs[mid]
+        if p < b + sizeof(SBig) then hi := mid - 1
+        else if p >= b + sizeof(SBig) + b.cap then lo := mid + 1
+        else return b
+    }
+    return &null
+end
+
+#---------------------------------------------------------------------------
+# Allocation.
+#---------------------------------------------------------------------------
+
+# n bytes for a string
+procedure .rt_str_alloc(n:uword) : *byte
+    local t:*STier, a:*SArea, p:*byte, ti:word
+    if n = 0 then n := 1
+    if str_ready = 0 then str_init()
+    account(n)
+    if n > LARGE_MIN then return big_alloc(n)
+    ti := 0
+    if n > SMALL_MAX then ti := 1
+    t := stiers[ti]
+    a := t.cur
+    if /a | a.bump + n > a.limit then a := next_room(t, ti, n)
+    p := a.bump
+    a.bump +:= n
+    return p
+end
+
+# grow the string [x, x + len) (len > 0) by add bytes in place, if it ends
+# exactly at its area's bump pointer or its block's used end: nothing was
+# allocated after it, so nothing else can be overwritten
+procedure .rt_str_extend(x:*byte, len:uword, add:uword) : int32
+    local a:*SArea, b:*SBig, e:*byte
+    e := x + len
+    a := area_of(x)
+    if \a then {
+        if a.bump = e & e + add <= a.limit then {
+            a.bump +:= add
+            account(add)
+            return 1
+        }
+        return 0
+    }
+    if nbigs > 0 then {
+        b := big_of(x)
+        if \b & b + sizeof(SBig) + b.used = e & b.used + add <= b.cap then {
+            b.used +:= add
+            account(add)
+            return 1
+        }
+    }
+    return 0
+end
+
+# do x and y lie in the same area or block (a span over both is safe)?
+procedure .rt_str_same(x:*byte, y:*byte) : int32
+    local a:*SArea, b:*SBig
+    a := area_of(x)
+    if \a then {
+        if area_of(y) = a then return 1
+        return 0
+    }
+    if nbigs > 0 then {
+        b := big_of(x)
+        if \b & big_of(y) = b then return 1
+    }
+    return 0
+end
+
+#---------------------------------------------------------------------------
+# Collection.
+#---------------------------------------------------------------------------
+
+# set bits lo to hi of bitmap m
+procedure .setbits(m:*uword, lo:uword, hi:uword)
+    while lo <= hi & iand(lo, 63) ~= 0 do {
+        m[shift_right(lo, 6)] := ior(m[shift_right(lo, 6)], shift_left(1, iand(lo, 63)))
+        lo +:= 1
+    }
+    while lo + 63 <= hi do {
+        m[shift_right(lo, 6)] := icom(0)
+        lo +:= 64
+    }
+    while lo <= hi do {
+        m[shift_right(lo, 6)] := ior(m[shift_right(lo, 6)], shift_left(1, iand(lo, 63)))
+        lo +:= 1
+    }
+end
+
+# mark the n bytes at p (n > 0) if they are in string memory; 0 if not
+procedure .rt_str_mark(p:*byte, n:uword) : int32
+    local a:*SArea, b:*SBig, e:*byte
+    a := area_of(p)
+    if \a then {
+        e := p + n
+        if e > a.top then e := a.top
+        setbits(a.marks, shift_right(p - a.base, a.gshift), shift_right(e - 1 - a.base, a.gshift))
+        return 1
+    }
+    if nbigs > 0 then {
+        b := big_of(p)
+        if \b then {
+            b.mark := 1
+            return 1
+        }
+    }
+    return 0
+end
+
+# turn an area's unmarked granules into its gaps and clear its marks; the
+# live bytes (in whole granules)
+procedure .sweep_area(a:*SArea) : uword
+    local g:uword, first:uword, i:uword, w:uword, start:uword, inrun:word, live:uword
+    local minrun:uword, lo:*byte, hi:*byte
+    minrun := 2
+    if a.gshift > 3 then minrun := 1
+    a.ngaps := 0
+    a.gapi := 0
+    first := shift_right(a.data - a.base, a.gshift)
+    live := 0
+    inrun := 0
+    i := first
+    while i <= a.nbits do {
+        # i = nbits ends a run at the area's end
+        if i < a.nbits then {
+            w := a.marks[shift_right(i, 6)]
+            if iand(i, 63) = 0 & i + 64 <= a.nbits & (w = 0 | w = icom(0)) then {
+                # a whole word of granules at once
+                if w = 0 then {
+                    if inrun = 0 then {
+                        start := i
+                        inrun := 1
+                    }
+                } else {
+                    live +:= 64
+                    if inrun ~= 0 then {
+                        inrun := 0
+                        if i - start >= minrun then {
+                            if a.ngaps = a.gcap then {
+                                a.gcap := a.gcap * 2 + 16
+                                a.gaps := realloc(a.gaps, 2 * a.gcap * WordSize)
+                                if /a.gaps then rt_fatal("out of memory (string gaps)")
+                            }
+                            a.gaps[2 * a.ngaps] := a.base + shift_left(start, a.gshift)
+                            a.gaps[2 * a.ngaps + 1] := a.base + shift_left(i, a.gshift)
+                            a.ngaps +:= 1
+                        }
+                    }
+                }
+                i +:= 64
+                next
+            }
+            if iand(w, shift_left(1, iand(i, 63))) = 0 then {
+                if inrun = 0 then {
+                    start := i
+                    inrun := 1
+                }
+                i +:= 1
+                next
+            }
+            live +:= 1
+        }
+        if inrun ~= 0 then {
+            inrun := 0
+            if i - start >= minrun then {
+                if a.ngaps = a.gcap then {
+                    a.gcap := a.gcap * 2 + 16
+                    a.gaps := realloc(a.gaps, 2 * a.gcap * WordSize)
+                    if /a.gaps then rt_fatal("out of memory (string gaps)")
+                }
+                a.gaps[2 * a.ngaps] := a.base + shift_left(start, a.gshift)
+                a.gaps[2 * a.ngaps + 1] := a.base + shift_left(i, a.gshift)
+                a.ngaps +:= 1
+            }
+        }
+        i +:= 1
+    }
+    memset(a.marks, 0, shift_right(a.nbits, 3))
+    # the next allocation takes the first gap
+    a.bump := a.data
+    a.limit := a.data
+    return shift_left(live, a.gshift)
+end
+
+# after marking: free what is unmarked; the live string bytes
+procedure .rt_str_sweep() : uword
+    local ti:word, t:*STier, a:*SArea, prev:*SArea, nxt:*SArea, live:uword, l:uword
+    local i:word, j:word, b:*SBig, gi:word, gsz:uword
+    live := 0
+    str_free_bytes := 0
+    str_ngaps := 0
+    str_maxgap := 0
+    every ti := 0 to 1 do {
+        t := stiers[ti]
+        prev := &null
+        a := t.areas
+        while \a do {
+            nxt := a.nxt
+            l := sweep_area(a)
+            if l = 0 & t.nareas > 1 then {
+                # an empty area goes back (one is kept)
+                if /prev then t.areas := nxt else prev.nxt := nxt
+                t.nareas -:= 1
+                free_area(a)
+            } else {
+                live +:= l
+                every gi := 0 to a.ngaps - 1 do {
+                    gsz := a.gaps[2 * gi + 1] - a.gaps[2 * gi]
+                    str_free_bytes +:= gsz
+                    if gsz > str_maxgap then str_maxgap := gsz
+                }
+                str_ngaps +:= a.ngaps
+                prev := a
+            }
+            a := nxt
+        }
+        t.cur := t.areas
+    }
+    j := 0
+    every i := 0 to nbigs - 1 do {
+        b := bigs[i]
+        if b.mark ~= 0 then {
+            b.mark := 0
+            live +:= b.used
+            bigs[j] := b
+            j +:= 1
+        } else {
+            heap_bytes -:= sizeof(SBig) + b.cap
+            str_nbigs -:= 1
+            str_big_bytes -:= sizeof(SBig) + b.cap
+            free(b)
+        }
+    }
+    nbigs := j
+    str_live_bytes := live
+    return live
+end

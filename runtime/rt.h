@@ -433,6 +433,7 @@ enum { GK_Free = 0,
        GK_Frame };
 void *rt_alloc_block(size_t n);   /* starts with a title word */
 void *rt_alloc_atomic(size_t n);  /* no pointers */
+void *rt_str_alloc(size_t n);     /* string bytes (rt_str.ticn) */
 void *rt_alloc_descs(size_t n);   /* array of Desc */
 void *rt_alloc_ptrs(size_t n);    /* array of pointers to objects */
 void *rt_alloc_actrecs(size_t n); /* array of ActRec */

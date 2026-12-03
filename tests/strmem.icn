@@ -1,0 +1,108 @@
+# strmem.icn -- string memory (doc/string-memory.md): appends in place
+# must never overwrite another string's bytes, substrings must outlive
+# their parents, and strings must survive collections whatever their size
+procedure main()
+    prefixes()
+    suffixes()
+    substrings()
+    interleaved()
+    spans()
+    large()
+    churn()
+end
+
+# appending to a prefix of a longer string leaves the longer one alone
+procedure prefixes()
+    local x, y, z
+    x := "abc" || "def"                 # a new string at the bump pointer
+    y := x[1:3]
+    y ||:= "Z"
+    write("prefix: ", x, " ", y)
+    z := x
+    z ||:= "1"                          # x itself ends at the bump pointer
+    x ||:= "2"                          # and must not see z's byte
+    write("shared: ", x, " ", z)
+end
+
+# a suffix ending at the bump pointer may grow; the whole is unchanged
+procedure suffixes()
+    local x, y
+    x := "uvw" || "xyz"
+    y := x[-2:0]
+    y ||:= "!"
+    write("suffix: ", x, " ", y)
+end
+
+# substrings keep their bytes after the parent is gone and the space reused
+procedure substrings()
+    local x, keep, i, junk
+    keep := []
+    every i := 1 to 200 do {
+        x := repl(string(i % 10), 50) || "<" || i || ">"
+        put(keep, x[-6:0])
+    }
+    x := &null
+    collect()
+    junk := []
+    every i := 1 to 2000 do put(junk, repl("#", i % 97 + 1) || i)
+    collect()
+    every i := 1 to 200 by 37 do writes(keep[i], " ")
+    write()
+end
+
+# two strings built in turns, with collections in between
+procedure interleaved()
+    local a, b, i
+    a := b := ""
+    every i := 1 to 3000 do {
+        a ||:= "a" || (i % 10)
+        b ||:= "b" || (i % 7)
+        if i % 500 = 0 then collect()
+    }
+    write("interleaved: ", *a, " ", *b, " ", a[1:12], " ", b[-11:0], " ", a[5001:5011])
+end
+
+# adjacent strings joined without copying must stay intact
+procedure spans()
+    local s, t, i, parts
+    s := ""
+    every i := 1 to 1000 do s ||:= "<" || i || ">"
+    t := s[1:20] || s[20:40]
+    collect()
+    write("span: ", *s, " ", s[-12:0], " ", t)
+    parts := []
+    every i := 1 to 50 do put(parts, "p" || i)
+    s := ""
+    every s ||:= !parts
+    collect()
+    write("parts: ", s)
+end
+
+# strings past the large threshold, built, sliced and collected
+procedure large()
+    local s, t, u, i
+    s := ""
+    every i := 1 to 40000 do s ||:= right(i, 8)
+    t := s[100001:100025]
+    u := s || "end"
+    s := &null
+    collect()
+    write("large: ", *u, " ", t, " ", u[-12:0], " ", u[1:9])
+    s := repl("x", 300000)
+    s[150000] := "Y"
+    collect()
+    write("large2: ", *s, " ", s[149998:150003], " ", s[-3:0])
+end
+
+# many short-lived strings with collections; a checksum of the survivors
+procedure churn()
+    local T, i, k, sum
+    T := table()
+    every i := 1 to 20000 do {
+        T[i % 1000] := map(right(i, 6), "0123456789", "abcdefghij") || "." || i
+        if i % 4000 = 0 then collect()
+    }
+    sum := 0
+    every k := key(T) do sum +:= *T[k] + ord(T[k][1])
+    write("churn: ", *T, " ", sum, " ", T[0], " ", T[999])
+end

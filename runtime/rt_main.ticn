@@ -11,6 +11,7 @@ $define D_Coexpr 16rB000000000000012
 $define StringLimit 16
 $define ListLimit 6
 
+external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
 external stdout : *byte
 external stderr : *byte
 external fflush(*byte) : int32
@@ -168,7 +169,7 @@ private hostprog, showline, showlevel, outimage1, printimage, tracing, kwname, t
 #---------------------------------------------------------------------------
 
 procedure .rt_strbuf(n:word) : *byte
-    return rt_alloc_atomic(n + 1)
+    return rt_str_alloc(n + 1)
 end
 
 procedure .rt_strdup(s:*byte, n:word) : Desc

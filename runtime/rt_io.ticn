@@ -22,6 +22,7 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
 external stdin : *byte
 external stdout : *byte
 external stderr : *byte
@@ -51,7 +52,7 @@ external rt_outstr(*byte, *Desc)
 external rt_cname(*Desc) : *byte
 external rt_strdup(*byte, word) : Desc
 external rt_gc_collect(*Frame)
-external rt_gc_explicit(*Frame)
+external rt_gc_explicit(*Frame, word)
 external rt_special_write(*File, *byte, word)
 external rt_special_reads(*File, word, *Desc) : int32
 external rt_special_open_p(*Desc, *byte, int32, *Desc, *Desc) : int32
@@ -197,7 +198,7 @@ function .reads
         if rt_special_reads(f, n, res) ~= 0 then return S_Ret
         return S_Fail
     }
-    buf := rt_alloc_atomic(n)
+    buf := rt_str_alloc(n)
     if iand(f.status, Fs_Socket) ~= 0 then {
         # a socket returns what has arrived, up to n bytes
         repeat {
@@ -391,7 +392,7 @@ function .collect
     if nargs > 0 & argv[0].dw ~= D_Null then region := get_int(argv[0])
     if region < 0 | region > 3 then rt_error(205, argv[0])
     if nargs > 1 & argv[1].dw ~= D_Null & get_int(argv[1]) < 0 then rt_error(205, argv[1])
-    rt_gc_explicit(rt_curframe)
+    rt_gc_explicit(rt_curframe, region)
     res[0] := nulldesc
     return S_Ret
 end

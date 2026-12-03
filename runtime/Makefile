@@ -12,7 +12,7 @@ CFLAGS  = -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -O2 -flto -Wall -Wextra -Wno-
 SRCS    = rt_func.c rt_func2.c rt_posix.c rt_special.c rt_dbm.c rt_msg.c rt_odbc.c rt_window.c
 BCS     = $(SRCS:.c=.bc)
 # modules written in typed Icon (.ticn files, compiled by icnc -sys; see compiler/sysgen.icn)
-ISRCS   = rt_table.ticn rt_list.ticn rt_gc.ticn rt_arith.ticn rt_struct.ticn rt_value.ticn rt_proc.ticn rt_fn.ticn rt_image.ticn rt_fn2.ticn rt_pattern.ticn rt_reflect.ticn rt_big.ticn rt_extern.ticn rt_main.ticn rt_io.ticn rt_keyword.ticn rt_builtin.ticn rt_color.ticn rt_thread.ticn rt_load.ticn
+ISRCS   = rt_table.ticn rt_list.ticn rt_gc.ticn rt_arith.ticn rt_struct.ticn rt_value.ticn rt_proc.ticn rt_fn.ticn rt_image.ticn rt_fn2.ticn rt_pattern.ticn rt_reflect.ticn rt_big.ticn rt_extern.ticn rt_main.ticn rt_io.ticn rt_keyword.ticn rt_builtin.ticn rt_color.ticn rt_thread.ticn rt_load.ticn rt_str.ticn
 .PRECIOUS: %.ll
 IBCS    = $(ISRCS:.ticn=.bc)
 ICNC_SYS = ../bin/icnc-boot

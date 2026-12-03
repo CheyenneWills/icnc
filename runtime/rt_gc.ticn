@@ -38,9 +38,7 @@ $define DEFTHRESHOLD 8388608     # smaller heaps stay in cache
 $define FRAME_SLOTS  80          # offset of Frame.slots
 $define CSENTRY      24          # size of CsEntry
 
-# a hash map from page numbers to chunk / large-object headers; keys are
-# stored + 2, so that 0 is empty and 1 deleted
-record .PMap(keys:*uword, vals:**byte, cap:uword, used:uword)
+# (PMap, the page map, is in rt_types.ticn: rt_str.ticn uses it too)
 
 record .Chunk(objsize:uint32, nobjs:uint32, cls:uint32, pad:uint32, magic:uword, base:*byte, kinds:*byte, marks:*byte, nxt:*Chunk)
 record .Large(size:uword, total:uword, kind:byte, mark:byte, nxt:*Large, pad:uword)
@@ -59,7 +57,16 @@ external strtoull(*byte, *byte, int32) : uword
 external fprintf(*byte, *byte, ...) : int32
 external stderr : *byte
 external rt_dispatch_signals()
-external rt_cat_reset()
+external rt_str_mark(*byte, uword) : int32    # string memory (rt_str.ticn)
+external rt_str_sweep() : uword
+external str_nareas : word
+external str_area_bytes : uword
+external str_free_bytes : uword
+external str_ngaps : word
+external str_maxgap : uword
+external str_nbigs : word
+external str_big_bytes : uword
+external str_live_bytes : uword
 external rt_cpu_usec() : word           # processor time used (rt_func.c)
 external table_new(int32, *Desc) : *Table
 external table_insert(*Table, *Desc, *Desc)
@@ -91,6 +98,8 @@ global mstack:*MarkItem, msp:uword, mcap:uword
 global rt_roots:[4096]*Desc, rt_nroots:int32
 global markers:[32]Marker, nmarkers:word
 global gc_explicit:word, gc_usec:word   # collections asked for by collect(); time collecting
+global gc_cause:word                    # what made the pending collection due: 2 string, 3 block
+global gc_bystring:word, gc_byblock:word   # collections by region (&collections)
 
 # the allocation fast path is specialized into each allocator
 inline gc_alloc_z, gc_alloc, objindex, chunk_of
@@ -257,8 +266,11 @@ procedure .gc_alloc_z(n:uword, kind:word, zero:uword) : *byte
         ch := chunk_of(o)
         ch.kinds[objindex(ch, o)] := kind
         bytes_since_gc +:= sz
-        if kind = GK_Atomic then rt_alloc_str +:= sz else rt_alloc_blk +:= sz
-        if bytes_since_gc > gc_threshold then rt_gc_pending := 1
+        rt_alloc_blk +:= sz                 # (strings are in rt_str.ticn)
+        if bytes_since_gc > gc_threshold & rt_gc_pending = 0 then {
+            rt_gc_pending := 1
+            gc_cause := 3
+        }
         return o
     }
     return gc_alloc_large(n, kind)
@@ -283,8 +295,11 @@ procedure .gc_alloc_large(n:uword, kind:word) : *byte
     }
     heap_bytes +:= total
     bytes_since_gc +:= total
-    if kind = GK_Atomic then rt_alloc_str +:= total else rt_alloc_blk +:= total
-    if bytes_since_gc > gc_threshold then rt_gc_pending := 1
+    rt_alloc_blk +:= total
+    if bytes_since_gc > gc_threshold & rt_gc_pending = 0 then {
+        rt_gc_pending := 1
+        gc_cause := 3
+    }
     return L + sizeof(Large)
 end
 
@@ -434,8 +449,8 @@ procedure .rt_gc_find_list(head:*Lelem) : *List
 end
 
 procedure .mark_desc(d:*Desc)
-    if iand(d.dw, F_Nqual) = 0 then {          # a string
-        if d.dw ~= 0 then mark_ptr(d.v)
+    if iand(d.dw, F_Nqual) = 0 then {          # a string: its bytes, or its block
+        if d.dw ~= 0 & rt_str_mark(d.v, d.dw) = 0 then mark_ptr(d.v)
     } else if iand(d.dw, F_Ptr) ~= 0 then mark_ptr(d.v)
 end
 
@@ -706,12 +721,15 @@ procedure .sweep()
         }
         L := nxt
     }
-    live_after_gc := live
+    live_after_gc := live + rt_str_sweep()
 end
 
 procedure .rt_gc_collect(f:*Frame)
     local it:MarkItem, t0:word
     t0 := rt_cpu_usec()
+    if rt_gc_pending ~= 0 then {
+        if gc_cause = 2 then gc_bystring +:= 1 else gc_byblock +:= 1
+    }
     rt_gc_pending := 0
     rt_gc_count +:= 1
     if rt_sigpending ~= 0 then rt_dispatch_signals()
@@ -722,7 +740,6 @@ procedure .rt_gc_collect(f:*Frame)
         scan(it)
     }
     sweep()
-    rt_cat_reset()                     # the append buffer may have been freed
     bytes_since_gc := 0
     if fixed_threshold ~= 0 then gc_threshold := fixed_threshold
     else {
@@ -731,13 +748,18 @@ procedure .rt_gc_collect(f:*Frame)
     }
     gc_usec +:= rt_cpu_usec() - t0
     if \getenv("ICNC_GCSTATS") then
-        fprintf(stderr, "[gc %lld: live %zu KB, heap %zu KB]\n", rt_gc_count,
-                shift_right(live_after_gc, 10), shift_right(heap_bytes, 10))
+        fprintf(stderr, "[gc %lld: live %zu KB (strings %zu KB), heap %zu KB, string areas %lld (%zu KB free in %lld gaps), large strings %lld]\n",
+                rt_gc_count, shift_right(live_after_gc, 10), shift_right(str_live_bytes, 10),
+                shift_right(heap_bytes, 10), str_nareas, shift_right(str_free_bytes, 10), str_ngaps,
+                str_nbigs)
 end
 
-# a collection asked for by collect()
-procedure .rt_gc_explicit(f:*Frame)
+# a collection asked for by collect(region): 2 string, 3 block, else all
+procedure .rt_gc_explicit(f:*Frame, region:word)
     gc_explicit +:= 1
+    if region = 2 then gc_bystring +:= 1
+    else if region = 3 then gc_byblock +:= 1
+    rt_gc_pending := 0
     rt_gc_collect(f)
 end
 
@@ -760,6 +782,8 @@ function .icncstats
     t := table_new(T_Table, nulldesc)
     statentry(t, "collections", rt_gc_count)
     statentry(t, "collections_explicit", gc_explicit)
+    statentry(t, "collections_string", gc_bystring)
+    statentry(t, "collections_block", gc_byblock)
     statentry(t, "collect_usec", gc_usec)
     statentry(t, "heap_bytes", heap_bytes)
     statentry(t, "live_after_gc", live_after_gc)
@@ -767,6 +791,14 @@ function .icncstats
     statentry(t, "gc_threshold", gc_threshold)
     statentry(t, "allocated_string_bytes", rt_alloc_str)
     statentry(t, "allocated_block_bytes", rt_alloc_blk)
+    statentry(t, "string_areas", str_nareas)
+    statentry(t, "string_area_bytes", str_area_bytes)
+    statentry(t, "string_live_bytes", str_live_bytes)
+    statentry(t, "string_free_bytes", str_free_bytes)
+    statentry(t, "string_gaps", str_ngaps)
+    statentry(t, "string_largest_gap", str_maxgap)
+    statentry(t, "large_strings", str_nbigs)
+    statentry(t, "large_string_bytes", str_big_bytes)
     statentry(t, "cat_spans", cat_spans)
     statentry(t, "cat_inplace", cat_inplace)
     statentry(t, "cat_copies", cat_copies)

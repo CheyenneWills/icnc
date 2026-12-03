@@ -12,6 +12,13 @@ $define PF_Raw 1
 
 record .Timeval(sec:word, usec:word)
 
+external getenv(*byte) : *byte
+external strtol(*byte, *byte, int32) : word
+external rt_str_region() : uword        # string memory (rt_str.ticn)
+external rt_str_inuse() : uword
+external rt_heap_bytes() : uword
+external gc_bystring : word
+external gc_byblock : word
 external gettimeofday(*Timeval, *byte) : int32
 external time(*word) : word
 external localtime(*word) : *byte
@@ -91,7 +98,7 @@ external op_refresh(*Desc, *Desc) : int32
 external op_bang(*Desc, *Desc, *Desc) : int32
 external op_tabmat(*Desc, *Desc, *Desc) : int32
 
-private opa, cstr, kwgen_resume, w_op_plus, w_op_minus, w_op_mult, w_op_div, w_op_mod, w_op_power, w_op_numeq, w_op_numne, w_op_numlt, w_op_numle, w_op_numgt, w_op_numge, w_op_lexeq, w_op_lexne, w_op_lexlt, w_op_lexle, w_op_lexgt, w_op_lexge, w_op_eqv, w_op_neqv, w_op_cat, w_op_lconcat, w_op_unions, w_op_inter, w_op_diff, w_op_subsc, w_op_asgn, w_op_swap, w_op_rasgn, w_op_rswap, w_op_sect, w_op_toby, w_op_neg, w_op_number, w_op_compl, w_op_size, w_op_nonnull, w_op_null, w_op_value, w_op_random, w_op_refresh, w_op_bang, w_op_tabmat
+private opa, cstr, kwgen_resume, regionsize, w_op_plus, w_op_minus, w_op_mult, w_op_div, w_op_mod, w_op_power, w_op_numeq, w_op_numne, w_op_numlt, w_op_numle, w_op_numgt, w_op_numge, w_op_lexeq, w_op_lexne, w_op_lexlt, w_op_lexle, w_op_lexgt, w_op_lexge, w_op_eqv, w_op_neqv, w_op_cat, w_op_lconcat, w_op_unions, w_op_inter, w_op_diff, w_op_subsc, w_op_asgn, w_op_swap, w_op_rasgn, w_op_rswap, w_op_sect, w_op_toby, w_op_neg, w_op_number, w_op_compl, w_op_size, w_op_nonnull, w_op_null, w_op_value, w_op_random, w_op_refresh, w_op_bang, w_op_tabmat
 inline opa
 
 #---------------------------------------------------------------------------
@@ -314,6 +321,17 @@ const kwcounts:[5]word
     0, 4, 3, 3, 4
 end
 
+# Icon 9.5's region size from the environment, or its default
+procedure .regionsize(name:*byte) : word
+    local e:*byte, n:word
+    e := getenv(name)
+    if \e then {
+        n := strtol(e, &null, 10)
+        if n > 0 then return n
+    }
+    return 500000
+end
+
 procedure .kwgen_resume(res:*Desc, g:*Gen) : int32
     local id:word, i:word, s:*byte
     id := g.w[0]
@@ -327,15 +345,32 @@ procedure .kwgen_resume(res:*Desc, g:*Gen) : int32
         return S_Susp
     }
     if i >= kwcounts[id] then return S_Fail
-    if id = GENKEY_COLLECTIONS then {
-        if i = 0 then mkint(res, rt_gc_count) else mkint(res, 0)
-    } else if id = GENKEY_ALLOCATED then {                                     # &allocated: total, static, string, block
+    # the regions: static (none: icnc has no static region), string (string
+    # memory, rt_str.ticn), block (the rest of the heap)
+    if id = GENKEY_COLLECTIONS then {                       # total, static, string, block
+        if i = 0 then mkint(res, rt_gc_count)
+        else if i = 2 then mkint(res, gc_bystring)
+        else if i = 3 then mkint(res, gc_byblock)
+        else mkint(res, 0)
+    } else if id = GENKEY_ALLOCATED then {                  # total, static, string, block
         if i = 0 then mkint(res, rt_alloc_str + rt_alloc_blk)
         else if i = 2 then mkint(res, rt_alloc_str)
         else if i = 3 then mkint(res, rt_alloc_blk)
         else mkint(res, 0)
-    } else if id = GENKEY_REGIONS & i > 0 then mkint(res, 500000)            # &regions: fixed sizes
-    else mkint(res, 0)
+    } else if id = GENKEY_REGIONS then {                    # static, string, block: sizes
+        # [dialect] Icon 9.5 reports its configured region sizes (STRSIZE,
+        # BLKSIZE; 500000); icnc's regions grow as needed, so under Icon
+        # semantics it reports those, under -unicon the real sizes
+        if i = 0 then mkint(res, 0)
+        else if icn_compat = DIALECT_ICON & i = 1 then mkint(res, regionsize("STRSIZE"))
+        else if icn_compat = DIALECT_ICON then mkint(res, regionsize("BLKSIZE"))
+        else if i = 1 then mkint(res, rt_str_region())
+        else mkint(res, rt_heap_bytes() - rt_str_region())
+    } else if id = GENKEY_STORAGE then {                    # static, string, block: in use
+        if i = 1 then mkint(res, rt_str_inuse())
+        else if i = 2 then mkint(res, rt_heap_bytes() - rt_str_region())
+        else mkint(res, 0)
+    } else mkint(res, 0)
     return S_Susp
 end
 

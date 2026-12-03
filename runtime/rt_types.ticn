@@ -108,6 +108,11 @@ external big_arith(int32, *Desc, *Desc) : Desc
 external big_neg(*Desc) : Desc
 external big_cmp(*Desc, *Desc) : int32
 external big_to_real(*Desc) : double
+# a hash map from page numbers to chunk / large-object / string-area
+# headers (rt_gc.ticn: pmap_put, pmap_get, pmap_del); keys are stored + 2,
+# so that 0 is empty and 1 deleted
+record .PMap(keys:*uword, vals:**byte, cap:uword, used:uword)
+
 external memcpy(*byte, *byte, uword) : *byte
 external list_new(word, *Desc) : *List
 external list_put(*List, *Desc)
