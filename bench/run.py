@@ -18,7 +18,9 @@ Every run is a separate process group; on a timeout the whole group is
 killed, so nothing is left running.
 
 gcon implements Icon 9.5, not Unicon: where its output differs from the
-Unicon interpreter's it is still timed, and marked.
+Unicon interpreter's it is still timed, and marked.  jcon (Icon on the Java
+virtual machine; $JCON or ../jcon) likewise, and runs only the programs in
+Icon syntax.
 
 usage: [ICNC_BASE=tree] bench/run.py [--runs N] [--only name,...] [--impls a,b,...] [--timeout s]
 """
@@ -81,9 +83,14 @@ BENCHMARKS = [
     ("spectral-norm", "run_spectralnorm", ["300"], False, None, True),
 ]
 
+# jcon (Icon on the Java virtual machine; Icon 9.5, not Unicon): $JCON, else
+# a built checkout beside icnc's (../jcon)
+JCON = os.environ.get("JCON") or os.path.join(ROOT, "..", "jcon", "bin", "jcont")
+
 # "base": icnc from another checkout (ICNC_BASE=/path/to/tree), for A/B runs
 BASE = os.environ.get("ICNC_BASE")
 ALL_IMPLS = ["iconx", "iconc"] + (["gcon"] if os.path.exists(GCON) else []) + \
+            (["jcon"] if os.path.exists(JCON) else []) + \
             (["base"] if BASE else []) + ["icnc"]
 IMPLS = ALL_IMPLS
 
@@ -149,6 +156,10 @@ def build(name, uni, impl):
         cmd = ["unicon", "-C", "-s", "-o", exe, src] if uni else [ICONC_WRAP, "-s", "-o", exe, src]
     elif impl == "gcon":
         cmd = [GCON, "build", "-nographics", "-o", exe, src]
+    elif impl == "jcon":
+        if uni:
+            return None, 0.0, "Unicon syntax"
+        cmd = [JCON, "-u", "-o", exe, src]
     elif impl == "base":
         cmd = [os.path.join(BASE, "bin", "icnc"), "-unicon"] + (["-U"] if uni else []) + ["-o", exe, src]
     else:
