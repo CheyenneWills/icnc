@@ -34,8 +34,8 @@ The runtime (`runtime/`) is mostly *typed Icon* (`.ticn`), compiled by
 operating system and C libraries.  Typed Icon is ordinary Icon control
 structure with machine types and semantics; its declarations are removed
 by a pre-pass before `icont` sees the source, and `sysgen` combines them
-with the resulting ucode.  The header of `compiler/sysgen.icn` is its
-reference.
+with the resulting ucode.  `doc/typed-icon.md` describes it, and how it
+differs from Icon (its `p[i]` counts from 0, integers wrap, ...).
 
 ## 2. Values: descriptors
 

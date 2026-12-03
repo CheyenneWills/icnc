@@ -27,6 +27,9 @@ programs typically run 3–4 times faster than the Icon/Unicon interpreter
   the operating system and to C libraries.
 * **0BSD license.**  Compiled programs carry no obligations from icnc.
 
+`doc/highlights.md` describes what is unusual about icnc, compared with
+other Icon implementations and with compilers in general.
+
 ## Running icnc
 
 ```
@@ -321,7 +324,9 @@ Ryzen 9 9950X, the geometric mean over 15 programs:
 |---|---|
 | `compiler/icnc.icn` | the compiler: ucode to LLVM IR, and the driver |
 | `compiler/sysgen.icn` | the typed-Icon code generator (`icnc -sys`) |
+| `doc/highlights.md` | what is unusual about icnc, among Icon implementations and compilers |
 | `doc/internals.md` | how icnc works inside: values, frames, compiled code, memory |
+| `doc/typed-icon.md` | typed Icon, the runtime's language, and how it differs from Icon |
 | `doc/string-memory.md` | how strings are stored (`runtime/rt_str.ticn`) |
 | `doc/threads.md` | helper threads for blocking system calls (`runtime/rt_helper.c`) |
 | `compiler/ids.icn` | numbers the compiler and runtime share (keyword ids, dialects); `runtime/ids.h` is made from it |

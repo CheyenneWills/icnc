@@ -157,7 +157,9 @@ Unicon's single `name.u`, or Icon 9.5's `name.u1` and `name.u2`, which
 * The list of built-ins is generated from the sources: every `function
   .name` in `runtime/*.ticn` and every `FUNC(name)` in `runtime/*.c` becomes
   an entry of `builtins.def`.  To add one, write it in typed Icon in the
-  module it belongs to (see `compiler/sysgen.icn` for the language), or in
+  module it belongs to (see `doc/typed-icon.md` for the language, and its
+  differences from Icon: indexes count from 0, integers wrap, pointer
+  arithmetic counts bytes), or in
   C if it is an interface to the operating system or a C library.
 * **Parameter counts** (what `args()` and string invocation see):
   `runtime/arity.h` holds them, with `ICON_ARITY` entries where Icon 9.5

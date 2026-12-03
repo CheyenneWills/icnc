@@ -1,6 +1,7 @@
 ############################################################################
 #
 #  sysgen.icn -- typed ("system") Icon for writing the runtime in Icon.
+#  doc/typed-icon.md explains the language and how it differs from Icon.
 #
 #  icnc -sys compiles a file of typed declarations and procedures to an
 #  LLVM module with C-callable functions.  The extension, removed by a
@@ -42,7 +43,8 @@
 #       on store
 #     - p.f, for p a pointer to a record, is the field; a field of record
 #       type yields its address (a pointer)
-#     - p[i] is element i of the array p points to, counting from 0
+#     - p[i] is element i of the array p points to, counting from 0 (not an
+#       Icon subscript); p + n and p - n count bytes, whatever p points to
 #     - assigning a pointer to a record-typed field or variable copies the
 #       record (a memcpy of its size)
 #     - &null is the null pointer; \p and /p test against it
