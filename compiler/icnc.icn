@@ -270,7 +270,7 @@ end
 #   <prefix>/bin/icnc      <prefix>/lib/icnc (or lib64/icnc, libexec/icnc)
 procedure find_home()
     local h, p, d, f
-    if h := getenv("ICNC_HOME") then {
+    if (h := getenv("ICNC_HOME")) & *h > 0 then {      # (an empty one is unset)
         if exists(h || "/runtime/builtins.def") | exists(h || "/runtime/rt.h") then return h || "/runtime"
         return h
     }
