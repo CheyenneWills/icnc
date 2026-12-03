@@ -1,0 +1,11 @@
+# timekw.icn -- &time is the processor time used, so waiting does not
+# count, and computing does
+procedure main()
+    local t, i
+    t := &time
+    system("sleep 1")
+    write("sleeping counted: ", if &time - t < 300 then "no" else "yes")
+    t := &time
+    every i := 1 to 20000000
+    write("computing counted: ", if &time - t > 0 then "yes" else "no")
+end

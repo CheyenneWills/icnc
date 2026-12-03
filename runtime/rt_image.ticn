@@ -26,7 +26,6 @@ external rt_strdup(*byte, word) : Desc
 external big_image(*Desc) : Desc
 external rt_ext_image(*Desc) : Desc
 external pattern_image(*Desc) : Desc
-external rt_start_clock()
 external rt_init_arity()
 external k_input : Desc
 external k_output : Desc
@@ -253,7 +252,6 @@ procedure .rt_init_data()
     mkptr(k_input, D_File, f_input)
     mkptr(k_output, D_File, f_output)
     mkptr(k_errout, D_File, f_errout)
-    rt_start_clock()
     rt_init_arity()
 end
 

@@ -12,6 +12,7 @@ $define PF_Raw 1
 
 record .Timeval(sec:word, usec:word)
 
+external rt_cpu_usec() : word           # processor time (rt_func.c)
 external getenv(*byte) : *byte
 external strtol(*byte, *byte, int32) : word
 external rt_str_region() : uword        # string memory (rt_str.ticn)
@@ -201,11 +202,6 @@ end
 # icnc.icn.
 #---------------------------------------------------------------------------
 
-global start_tv:Timeval
-
-procedure .rt_start_clock()
-    gettimeofday(start_tv, &null)
-end
 
 procedure .cstr(res:*Desc, s:*byte) : int32
     res[0] := rt_strdup(s, strlen(s))
@@ -241,8 +237,8 @@ procedure .rt_keyword(id:int32, res:*Desc) : int32
     if id = KEY_PI then { mkreal(res, 3.141592653589793); return S_Ret }
     if id = KEY_PHI then { mkreal(res, 1.618033988749895); return S_Ret }
     if id = KEY_TIME then {
-        gettimeofday(tv, &null)
-        mkint(res, (tv.sec - start_tv.sec) * 1000 + (tv.usec - start_tv.usec) / 1000)
+        # processor time used, as in Icon and Unicon (not elapsed time)
+        mkint(res, rt_cpu_usec() / 1000)
         return S_Ret
     }
     if id = KEY_CLOCK then return timestr(res, "%H:%M:%S")
