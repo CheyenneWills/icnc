@@ -1,5 +1,5 @@
 _ICNC is defined
-keys: 23
+keys: 26
   allocated_block_bytes   integer
   allocated_since_gc      integer
   allocated_string_bytes  integer
@@ -19,10 +19,13 @@ keys: 23
   live_after_gc           integer
   string_area_bytes       integer
   string_areas            integer
+  string_compactions      integer
+  string_fixups           integer
   string_free_bytes       integer
   string_gaps             integer
   string_largest_gap      integer
   string_live_bytes       integer
+  string_moved_bytes      integer
 explicit collections: 3
 concatenations counted: yes
 collections >= 3: yes

@@ -9,6 +9,7 @@ procedure main()
     spans()
     large()
     churn()
+    compaction()
 end
 
 # appending to a prefix of a longer string leaves the longer one alone
@@ -105,4 +106,31 @@ procedure churn()
     sum := 0
     every k := key(T) do sum +:= *T[k] + ord(T[k][1])
     write("churn: ", *T, " ", sum, " ", T[0], " ", T[999])
+end
+
+# strings moved by compaction (collect() compacts): table keys, set
+# members, substrings and strings in records must all still be found
+record pair(a, b)
+procedure compaction()
+    local T, S, L, R, i, k, n, sub
+    T := table()
+    S := set()
+    L := []
+    every i := 1 to 3000 do {
+        put(L, "drop" || i)
+        T["key" || i] := i
+        insert(S, "m" || (i * 7))
+        put(L, "keep" || i)
+    }
+    every i := 1 to *L by 2 do L[i] := &null     # fragment the areas
+    sub := L[2][1:4]
+    R := pair("rec" || 1, "ord" || 2)
+    collect()
+    collect()
+    n := 0
+    every i := 1 to 3000 do if T["key" || i] = i then n +:= 1
+    every i := 1 to 3000 do if member(S, "m" || (i * 7)) then n +:= 1
+    k := 0
+    every i := 2 to *L by 2 do if L[i] == "keep" || (i / 2) then k +:= 1
+    write("compaction: ", n, " ", k, " ", sub, " ", R.a, R.b, " ", *T, " ", *S)
 end

@@ -57,7 +57,12 @@ external strtoull(*byte, *byte, int32) : uword
 external fprintf(*byte, *byte, ...) : int32
 external stderr : *byte
 external rt_dispatch_signals()
-external rt_str_mark(*byte, uword) : int32    # string memory (rt_str.ticn)
+external rt_str_mark_desc(*Desc) : int32       # string memory (rt_str.ticn)
+external rt_str_begin()
+external rt_str_want_compaction()
+external str_compactions : word
+external str_moved : uword
+external str_fixed : word
 external rt_str_sweep() : uword
 external str_nareas : word
 external str_area_bytes : uword
@@ -450,7 +455,7 @@ end
 
 procedure .mark_desc(d:*Desc)
     if iand(d.dw, F_Nqual) = 0 then {          # a string: its bytes, or its block
-        if d.dw ~= 0 & rt_str_mark(d.v, d.dw) = 0 then mark_ptr(d.v)
+        if d.dw ~= 0 & rt_str_mark_desc(d) = 0 then mark_ptr(d.v)
     } else if iand(d.dw, F_Ptr) ~= 0 then mark_ptr(d.v)
 end
 
@@ -733,6 +738,7 @@ procedure .rt_gc_collect(f:*Frame)
     rt_gc_pending := 0
     rt_gc_count +:= 1
     if rt_sigpending ~= 0 then rt_dispatch_signals()
+    rt_str_begin()                     # compacting string memory this time?
     mark_roots(f)
     while msp > 0 do {
         msp -:= 1
@@ -759,6 +765,7 @@ procedure .rt_gc_explicit(f:*Frame, region:word)
     gc_explicit +:= 1
     if region = 2 then gc_bystring +:= 1
     else if region = 3 then gc_byblock +:= 1
+    if region = (0 | 2) then rt_str_want_compaction()
     rt_gc_pending := 0
     rt_gc_collect(f)
 end
@@ -797,6 +804,9 @@ function .icncstats
     statentry(t, "string_free_bytes", str_free_bytes)
     statentry(t, "string_gaps", str_ngaps)
     statentry(t, "string_largest_gap", str_maxgap)
+    statentry(t, "string_compactions", str_compactions)
+    statentry(t, "string_moved_bytes", str_moved)
+    statentry(t, "string_fixups", str_fixed)
     statentry(t, "large_strings", str_nbigs)
     statentry(t, "large_string_bytes", str_big_bytes)
     statentry(t, "cat_spans", cat_spans)

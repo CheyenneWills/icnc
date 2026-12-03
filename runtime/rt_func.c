@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "version.h"
 #include "errjump.h"
+#include <stdlib.h>
 #include <time.h>
 
 /* icnc's version, kept in every compiled program ("strings prog") */
@@ -34,6 +35,20 @@ rt_error_jump(void)
 }
 #endif
 const word rt_errbuf_size = sizeof(rt_errbuf);
+
+/* sort n words (the places of string descriptors, rt_str.ticn) */
+static int
+cmp_words(const void *a, const void *b)
+{
+    uword x = *(const uword *)a, y = *(const uword *)b;
+    return x < y ? -1 : x > y;
+}
+
+void
+rt_sort_words(uword *a, uword n)
+{
+    qsort(a, (size_t)n, sizeof(uword), cmp_words);
+}
 
 /* processor time used, in microseconds (the collector's statistics) */
 word

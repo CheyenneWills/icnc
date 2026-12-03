@@ -69,6 +69,7 @@ Environment variables:
 | `ICNC_GCTHRESHOLD` | collect after this many bytes (a fixed threshold, for testing) |
 | `ICNC_GCSTATS` | print a line about each garbage collection |
 | `ICNC_NORECYCLE` | do not reuse procedure frames (for testing) |
+| `ICNC_STRCOMPACT` | compact string memory at every collection (for testing) |
 | `UNICON_SMTPSERVER`, `UNICON_USERADDRESS` | SMTP server and sender for `mailto:` files |
 
 ## Installing

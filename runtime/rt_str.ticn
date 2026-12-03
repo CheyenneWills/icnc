@@ -14,7 +14,13 @@
 # is marked and freed.  Marking a string descriptor sets the bits of the
 # granules its bytes cover, so a substring keeps only its own bytes alive;
 # at sweep the unmarked granules are free, and their runs are the next
-# gaps.  Nothing moves (compaction is a later stage).
+# gaps.  When the areas are fragmented, a collection compacts them
+# instead: the live granules slide to the start of their area and every
+# string descriptor pointing into them is moved with them (the collector is
+# precise, so it knows them all: rt_str_mark_desc records their places).
+# Compaction happens only when no runtime code is suspended on the native
+# stack (rt_ncallproc = 0), which is the only way a raw byte pointer could
+# be held across a collection.
 #
 # Concatenation (op_cat, rt_arith.ticn) uses two facts this module answers:
 # whether two strings are in the same area or block (so that a span over
@@ -33,7 +39,7 @@ $define LARGE_MIN       262144
 $define AREA_SHIFT      20              # the area map's keys: address / 1 MB
 
 # an area; marks is right after the header, the bytes after the bitmap
-record .SArea(base:*byte, data:*byte, top:*byte, bump:*byte, limit:*byte, gshift:word, marks:*uword, nbits:uword, gaps:*uword, ngaps:word, gcap:word, gapi:word, nxt:*SArea, tier:word)
+record .SArea(base:*byte, data:*byte, top:*byte, bump:*byte, limit:*byte, gshift:word, marks:*uword, nbits:uword, gaps:*uword, ngaps:word, gcap:word, gapi:word, nxt:*SArea, tier:word, r0:uword, nr:uword)
 record .STier(gshift:word, size:uword, areas:*SArea, cur:*SArea, nareas:word)
 # a large block; its bytes follow the header
 record .SBig(cap:uword, used:uword, mark:word, pad:word)
@@ -51,21 +57,32 @@ external rt_gc_pending : int32
 external rt_alloc_str : uword
 external heap_bytes : uword
 external gc_cause : word                 # 2 string, 3 block: what made a collection due
+external rt_ncallproc : word             # runtime code suspended on the native stack (rt_proc.ticn)
+external rt_sort_words(*uword, uword)    # qsort (rt_func.c)
+external getenv(*byte) : *byte
 
 global stiers:[2]STier, strmap:PMap, str_ready:word
 global bigs:**SBig, nbigs:word, cbigs:word
 # figures for icncstats(), as of the last sweep where it says so
 global str_nareas:word, str_area_bytes:uword, str_free_bytes:uword, str_ngaps:word
 global str_maxgap:uword, str_nbigs:word, str_big_bytes:uword, str_live_bytes:uword
+global str_compactions:word, str_moved:uword, str_fixed:word
+# compaction: planned for the next collection (2 asked by collect(2)), on
+# in the current one, and the places of the string descriptors to move
+global str_plan:word, str_compacting:word, str_always:word
+global fixups:*uword, nfix:uword, cfix:uword
+# an area's runs while it is compacted: old start, new start (pairs)
+global runs:*uword, nruns:uword, cruns:uword
 
 private str_init, account, new_area, free_area, take_gap, next_room, area_of, big_of
-private big_alloc, setbits, sweep_area
+private big_alloc, setbits, sweep_area, compact_area, fix_desc, plan_compaction, compact_fixups
 
 procedure .str_init()
     stiers[0].gshift := 3
     stiers[0].size := 1048576
     stiers[1].gshift := 6
     stiers[1].size := 4194304
+    if \getenv("ICNC_STRCOMPACT") then str_always := 1     # (for testing)
     str_ready := 1
 end
 
@@ -330,6 +347,39 @@ procedure .setbits(m:*uword, lo:uword, hi:uword)
     }
 end
 
+# collect(2): compact at this collection if possible
+procedure .rt_str_want_compaction()
+    str_plan := 2
+end
+
+# a collection begins: compact in it?
+procedure .rt_str_begin()
+    nfix := 0
+    str_compacting := 0
+    if str_ready ~= 0 & rt_ncallproc = 0 & (str_plan ~= 0 | str_always ~= 0) then str_compacting := 1
+    str_plan := 0
+end
+
+# mark a string descriptor's bytes; 0 if they are not in string memory
+procedure .rt_str_mark_desc(d:*Desc) : int32
+    local a:*SArea
+    if rt_str_mark(d.v, d.dw) = 0 then return 0
+    if str_compacting ~= 0 then {
+        a := area_of(d.v)
+        if \a then {
+            # its place, to move it with its bytes
+            if nfix = cfix then {
+                cfix := cfix * 2 + 4096
+                fixups := realloc(fixups, cfix * WordSize)
+                if /fixups then rt_fatal("out of memory (string fixups)")
+            }
+            fixups[nfix] := d
+            nfix +:= 1
+        }
+    }
+    return 1
+end
+
 # mark the n bytes at p (n > 0) if they are in string memory; 0 if not
 procedure .rt_str_mark(p:*byte, n:uword) : int32
     local a:*SArea, b:*SBig, e:*byte
@@ -425,6 +475,85 @@ procedure .sweep_area(a:*SArea) : uword
     return shift_left(live, a.gshift)
 end
 
+# slide an area's marked granules to its start, recording each run's old
+# and new start (in runs: the area's are a.r0 to a.r0 + a.nr - 1, in
+# address order) and clearing its marks; the bytes that stay
+procedure .compact_area(a:*SArea) : uword
+    local i:uword, start:uword, dst:*byte, src:*byte, len:uword, w:uword
+    a.r0 := nruns
+    dst := a.data
+    i := shift_right(a.data - a.base, a.gshift)
+    while i < a.nbits do {
+        w := a.marks[shift_right(i, 6)]
+        if iand(i, 63) = 0 & w = 0 then {
+            i +:= 64
+            next
+        }
+        if iand(w, shift_left(1, iand(i, 63))) = 0 then {
+            i +:= 1
+            next
+        }
+        start := i
+        while i < a.nbits & iand(a.marks[shift_right(i, 6)], shift_left(1, iand(i, 63))) ~= 0 do i +:= 1
+        src := a.base + shift_left(start, a.gshift)
+        len := shift_left(i - start, a.gshift)
+        if nruns + 1 >= cruns then {
+            cruns := cruns * 2 + 1024
+            runs := realloc(runs, 2 * cruns * WordSize)
+            if /runs then rt_fatal("out of memory (string runs)")
+        }
+        runs[2 * nruns] := src
+        runs[2 * nruns + 1] := dst
+        nruns +:= 1
+        if src ~= dst then {
+            memmove(dst, src, len)
+            str_moved +:= len
+        }
+        dst +:= len
+    }
+    a.nr := nruns - a.r0
+    memset(a.marks, 0, shift_right(a.nbits, 3))
+    # all the free space is one gap, which the next allocation takes
+    if a.gcap = 0 then {
+        a.gcap := 16
+        a.gaps := realloc(a.gaps, 2 * a.gcap * WordSize)
+        if /a.gaps then rt_fatal("out of memory (string gaps)")
+    }
+    a.ngaps := 0
+    if a.top - dst > 0 then {
+        a.gaps[0] := dst
+        a.gaps[1] := a.top
+        a.ngaps := 1
+    }
+    a.gapi := 0
+    a.bump := a.data
+    a.limit := a.data
+    return dst - a.data
+end
+
+# move a recorded descriptor with its bytes: find its run among its area's
+procedure .fix_desc(d:*Desc)
+    local lo:word, hi:word, mid:word, v:uword, os:uword, a:*SArea
+    a := area_of(d.v)
+    if /a | a.nr = 0 then return
+    v := d.v
+    lo := a.r0
+    hi := a.r0 + a.nr - 1
+    while lo < hi do {
+        mid := (lo + hi + 1) / 2
+        if runs[2 * mid] <= v then lo := mid else hi := mid - 1
+    }
+    os := runs[2 * lo]
+    d.v := runs[2 * lo + 1] + (v - os)
+end
+
+# after a sweep: compact at the next collection if the areas are mostly
+# free space in small gaps
+procedure .plan_compaction()
+    if str_ngaps > 0 & str_free_bytes * 4 > str_area_bytes & str_free_bytes / str_ngaps < 512 then
+        str_plan := 1
+end
+
 # after marking: free what is unmarked; the live string bytes
 procedure .rt_str_sweep() : uword
     local ti:word, t:*STier, a:*SArea, prev:*SArea, nxt:*SArea, live:uword, l:uword
@@ -439,7 +568,8 @@ procedure .rt_str_sweep() : uword
         a := t.areas
         while \a do {
             nxt := a.nxt
-            l := sweep_area(a)
+            if str_compacting ~= 0 then l := compact_area(a)
+            else l := sweep_area(a)
             if l = 0 & t.nareas > 1 then {
                 # an empty area goes back (one is kept)
                 if /prev then t.areas := nxt else prev.nxt := nxt
@@ -476,5 +606,34 @@ procedure .rt_str_sweep() : uword
     }
     nbigs := j
     str_live_bytes := live
+    if str_compacting ~= 0 then {
+        compact_fixups()
+        str_compactions +:= 1
+        str_compacting := 0
+    } else plan_compaction()
     return live
+end
+
+# move every recorded string descriptor with its bytes, each place once
+# (sorted, so that a place visited twice is not moved twice)
+procedure .compact_fixups()
+    local i:uword, prev:uword, d:*Desc
+    if nruns = 0 then {
+        nfix := 0
+        return
+    }
+    rt_sort_words(fixups, nfix)
+    prev := 0
+    i := 0
+    while i < nfix do {
+        if fixups[i] ~= prev then {
+            d := fixups[i]
+            fix_desc(d)
+            str_fixed +:= 1
+            prev := fixups[i]
+        }
+        i +:= 1
+    }
+    nfix := 0
+    nruns := 0
 end

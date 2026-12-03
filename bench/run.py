@@ -2,8 +2,8 @@
 """
 Benchmark icnc (stackless, LLVM) against iconx (the Unicon interpreter),
 iconc (the Unicon optimizing compiler, Icon -> C) and gcon (an independent
-Icon 9.5 implementation: a translator and a VM in C; gcon-repo/, built with
-its own build.sh).
+Icon 9.5 implementation: a translator and a VM in Go and C; $GCON, or a
+checkout beside icnc's built with its own build.sh).
 
 The programs are the benchmark suite shipped with Unicon (tests/bench): the
 classic Icon benchmarks plus sequential versions of the Computer Language
@@ -53,7 +53,11 @@ os.environ["PATH"] = os.path.join(UNICON_HOME, "bin") + os.pathsep + os.environ[
 WORK = os.path.join(HERE, "work")
 ICNC = os.path.join(ROOT, "bin", "icnc")
 ICONC_WRAP = os.path.join(HERE, "iconc-wrap")
-GCON = os.path.join(ROOT, "gcon-repo", "bin", "gcon")
+# gcon: $GCON, else a built checkout beside icnc's (../gcon) or inside it
+GCON = os.environ.get("GCON") or next(
+    (p for p in (os.path.join(ROOT, "..", "gcon", "bin", "gcon"),
+                 os.path.join(ROOT, "gcon-repo", "bin", "gcon")) if os.path.exists(p)),
+    os.path.join(ROOT, "..", "gcon", "bin", "gcon"))
 
 # name, run procedure (None: the program has its own main), arguments,
 # Unicon syntax?, stdin file, check output?

@@ -117,6 +117,7 @@ ahead of it, so a stray use of an installed tool fails visibly.
    run the GC stress variant, which finds missing roots in new code:
    ```
    ICNC_GCTHRESHOLD=20000 tests/run.sh coexpr.icn fixes.icn threads.icn scan.icn
+   ICNC_STRCOMPACT=1 ICNC_GCTHRESHOLD=3000 tests/run.sh strmem.icn strings.icn scan.icn
    ```
 4. For each failure, find the cause (section 5) and fix it at the place
    section 4 gives.  Rerun the single test while working:
@@ -240,6 +241,19 @@ Each lives in its own file: `rt_posix.c` (POSIX, sockets),
 compares with the reference.  Read the module's header comment before
 changing it: each says what it implements and how it differs.
 
+### 4.9 Strings in the runtime
+
+String bytes live in string memory (`runtime/rt_str.ticn`,
+`doc/string-memory.md`), which compaction may move.  So in new runtime
+code: allocate string bytes with `rt_str_alloc` (or `rt_strbuf`,
+`rt_strdup`), keep strings as descriptors in anything that lives across a
+safe point (frames, structures, generator state, registered roots), and
+never store a raw pointer to a string's bytes there.  Raw pointers in
+native locals are fine within one runtime call; across a call back into
+Icon (`rt_callproc`) they are safe only because compaction is skipped
+while one is active.  Test new string code with `ICNC_STRCOMPACT=1
+ICNC_GCTHRESHOLD=3000`.
+
 ## 5. Finding the cause of a failure
 
 | Symptom | Likely cause | Look at |
@@ -252,6 +266,7 @@ changing it: each says what it implements and how it differs.
 | `prepro` or a test printing `&features` fails | features | 4.5 |
 | `&errortext` differs | error messages | 4.6 |
 | a crash or wrong value only under `ICNC_GCTHRESHOLD` | a value not visible to the collector in new runtime code | the GC rules at the top of `runtime/rt_gc.ticn` |
+| a wrong string only under `ICNC_STRCOMPACT=1` | a raw pointer into string bytes kept where compaction cannot move it | the rule in section 4.9 |
 | `SKIP name (icont)` in `tests/suite.sh` | the test is in Unicon syntax; the runner translates the suite with `icont` | not a failure |
 
 To see a behavior, write a few lines that show it, run them under the

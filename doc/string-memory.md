@@ -1,9 +1,8 @@
 # String memory: design plan
 
-Status: stages 1 to 3 are implemented (`runtime/rt_str.ticn`, with the
-hooks in `rt_gc.ticn` and `op_cat` in `rt_arith.ticn`); the pointer audit
-and compaction (stages 4 and 5) are not.  Section 11 lists what the
-implementation settled that this plan left open.
+Status: stages 1 to 5 are implemented (`runtime/rt_str.ticn`, with the
+hooks in `rt_gc.ticn` and `op_cat` in `rt_arith.ticn`).  Section 11 lists
+what the implementation settled that this plan left open.
 
 ## 1. Why
 
@@ -201,8 +200,8 @@ benchmarks, and tests of its own) before the next.
    gap lists, bump allocation, adjacency and in-place append; the
    one-character table.  Tests for prefixes, shared substrings, appends
    after collections, and the quadratic cases.
-4. **Pointer audit** (section 7).
-5. **Compaction**, with its threshold and `collect(2)`.
+4. **Pointer audit** (section 7; done, section 12).
+5. **Compaction**, with its threshold and `collect(2)` (done, section 12).
 6. **Tuning**: tier boundaries, area sizes, thresholds, from the counters
    and benchmarks.
 
@@ -230,3 +229,31 @@ benchmarks, and tests of its own) before the next.
   fixed size.
 - `ICNC_GCSTATS=1` adds the live string bytes, the areas, their free space
   and gaps, and the large strings to its line per collection.
+
+## 12. As implemented (stages 4 and 5)
+
+**The audit.**  The collector reaches every descriptor through
+`mark_desc(address)` with the descriptor's own place (roots, globals,
+statics, frame slots, structure fields, pattern nodes, the descriptors C
+code registers with `rt_pushroot` or a marker), so each can be rewritten.
+Generators keep positions, not pointers, in their words.  The only raw
+byte pointers held while Icon code can run are in runtime code suspended
+by a call back into Icon (`rt_callproc`: the pattern matcher calling a
+function holds the subject's bytes), so compaction is skipped while
+`rt_ncallproc` is not zero; such a collection only sweeps.
+
+**Compaction.**  A collection compacts when the sweep before found the
+areas mostly free space in small gaps (a quarter or more of the area bytes
+free, in gaps averaging under 512 bytes), when `collect()` or `collect(2)`
+asks, or always with `ICNC_STRCOMPACT=1` (for testing).  Marking then
+records the places of the string descriptors that point into areas; each
+area's marked granules slide to its start (their old and new addresses
+kept per run), the places are sorted and each moved once by its run's
+offset, and each area's free space is a single gap.  Large blocks do not
+move.  `icncstats()` counts compactions, bytes moved and descriptors
+moved.
+
+Tested by running the focused tests and `tests/strmem.icn` with
+`ICNC_STRCOMPACT=1` (and a small `ICNC_GCTHRESHOLD`), and by icnc
+compiling itself with compaction at every collection: the output is
+identical.
