@@ -20,6 +20,8 @@ $define BIG_AND 0
 $define BIG_OR  1
 $define BIG_XOR 2
 
+external k_current : *CoExpr
+external rt_curframe : *Frame
 external k_subject : Desc
 external k_cset : Cset
 external k_ucase : Cset
@@ -233,10 +235,34 @@ function .ord
 end
 
 function .proc
-    local x:*Desc, s:Desc, kind:word, b:*Proc, i:word, nm:*byte, v:*Desc
+    local x:*Desc, s:Desc, kind:word, b:*Proc, i:word, nm:*byte, v:*Desc, c:*CoExpr, f:*Frame
     x := arg(nargs, argv, 0)
     if isqual(x) = 0 & dtype(x) = T_Proc then {
         res[0] := x
+        return S_Ret
+    }
+    # [dialect] Unicon: proc(C, i), the procedure at level i (default 1) of
+    # co-expression C.  In the current co-expression level 0 is the
+    # procedure calling proc, and each level is one caller further out; in
+    # another, level 0 is the procedure that created it and there is no
+    # other level (as Unicon 13.3 reports).  Icon 9.5: proc fails.
+    if icn_compat ~= 0 & isqual(x) = 0 & dtype(x) = T_Coexpr then {
+        i := optint(nargs, argv, 1, 1)
+        if i < 0 then return S_Fail
+        c := x.v
+        if c = k_current then {
+            f := rt_curframe
+            while i > 0 & \f do {
+                f := f.caller
+                i -:= 1
+            }
+        } else {
+            f := &null
+            if i = 0 then f := c.pristine
+        }
+        if /f then return S_Fail
+        if /f.proc then return S_Fail
+        mkptr(res, D_Proc, f.proc)
         return S_Ret
     }
     if rt_cnv_str(x, s) = 0 then return S_Fail

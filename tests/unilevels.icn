@@ -1,0 +1,61 @@
+# -U
+# unilevels.icn -- Unicon features used by its class library (uni/lib):
+# proc(C, i) and variable(s, C, i) at call-chain levels, and magnitude
+# suffixes in numbers (k m g t p, powers of 1024)
+
+global c, d
+
+procedure main()
+    local self, x
+    self := "main's"
+    x := 1
+    suffixes()
+    a()
+    write("main: self = ", self, ", x = ", x)
+    @c
+    write("c after @c: ", image(proc(c, 0)) | "fail", " ", image(proc(c, 1)) | "fail")
+    write("d never run: ", image(proc(d, 0)) | "fail")
+    write("current, default level: ", image(proc(&current)) | "fail")
+    write("negative level: ", image(proc(&current, -1)) | "fail")
+end
+
+procedure a()
+    local self
+    self := "a's"
+    b()
+    write("a: self = ", self)
+end
+
+procedure b()
+    local self, i
+    self := "b's"
+    every i := 0 to 3 do
+        write("proc level ", i, ": ", image(proc(&current, i)) | "fail")
+    write("variable levels: ", image(variable("self")), " ", image(variable("self", , 0)), " ",
+          image(variable("self", , 1)), " ", image(variable("self", , 2)), " ",
+          image(variable("x", , 2)) | "fail", " ", image(variable("x", , 1)) | "fail", " ",
+          image(variable("self", , 3)) | "fail")
+    variable("self", , 1) := "set by b"
+    variable("self", &current, 2) := "set by b too"
+    c := create g()
+    d := create 1
+    write("c in b: ", image(proc(c, 0)) | "fail", " ", image(proc(c, 1)) | "fail")
+end
+
+procedure g()
+    h()
+end
+
+procedure h()
+    suspend 1
+end
+
+procedure suffixes()
+    local s
+    write(1k, " ", 2M, " ", 3g, " ", 1T, " ", 1P, " ", -1K)
+    every s := "1k" | " 1k " | "1K" | "2m" | "1g" | "1t" | "1p" | "-1k" | "+2k" | "0k" |
+               "99999999999p" | "36rZk" | "1e" | "1x" | "1.5k" | "16rFFk" | "1kk" | "k" |
+               "1 k" | "1k1" | "1.5e3k" | "2r101k" | "1kb" | "1e3" do
+        write(image(s), " -> ", image(numeric(s)) | "fail", " ", image(integer(s)) | "fail", " ",
+              image(real(s)) | "fail")
+end

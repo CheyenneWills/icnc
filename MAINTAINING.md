@@ -50,21 +50,35 @@ language, so most work will follow Unicon.  Both are handled the same way.
 
 ## 2. Set up the references
 
+Build the references outside icnc's repository, for example beside it
+(`git clean -fdx` in icnc then leaves them alone):
+
 ```
-git clone <icon-repo> refbuild/icon        # or a copy of a local checkout
-cd refbuild/icon && make X-Configure name=linux && make
-git clone <unicon-repo> refbuild/unicon
-cd refbuild/unicon && ./configure && make -j
+work/
+    icnc/        this repository
+    icon/        Arizona Icon, built
+    unicon/      Unicon, built
+```
+
+```
+git clone <icon-repo> icon        # or a copy of a local checkout
+cd icon && make X-Configure name=linux && make
+git clone <unicon-repo> unicon
+cd unicon && ./configure && make -j
 ```
 
 Then in icnc's directory, copy `config.mk.example` to `config.mk` and set:
 
 ```
-ICON_HOME = /path/to/refbuild/icon
-UNICON_HOME = /path/to/refbuild/unicon
+ICON_HOME = /path/to/work/icon
+UNICON_HOME = /path/to/work/unicon
 ```
 
-(`refbuild/` is ignored by git.)  An installed Icon or Unicon works too
+or give them on the `make` command line (`make verify
+ICON_HOME=... UNICON_HOME=...`), which also reaches the builds icnc
+starts itself.  Run the test runners through `make verify` rather than
+by hand with these variables in the environment: `config.mk` takes
+precedence over the environment.  An installed Icon or Unicon works too
 (`UNICON_HOME = /usr`), but it has no test suites: set `ICON_TESTS` and
 `UNICON_TESTS` to the `tests/general` of a source checkout.
 

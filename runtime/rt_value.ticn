@@ -32,6 +32,7 @@ external rt_strdup(*byte, word) : Desc
 external rt_dbm_deref(*File, *Desc, *Desc)
 external rt_dbm_store(*File, *Desc, *Desc) : int32
 external big_parse(*byte, int32, int32, *Desc) : int32
+external big_shift(*Desc, word) : Desc
 external big_tostr(*Desc) : Desc
 external big_hash(*Desc) : uword
 external rt_ext_cmp(*Desc, *Desc) : word
@@ -199,16 +200,47 @@ end
 # Conversion.
 #---------------------------------------------------------------------------
 
+# the power of 1024 a magnitude suffix stands for: k m g t p (either
+# case), or 0
+procedure .magnitude(c:word) : word
+    c := ior(c, 32)
+    if c = 107 then return 1                   # k
+    if c = 109 then return 2                   # m
+    if c = 103 then return 3                   # g
+    if c = 116 then return 4                   # t
+    if c = 112 then return 5                   # p
+    return 0
+end
+
 # a number from the NUL-terminated string p (no surrounding spaces)
 procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
     local neg:int32, r:*byte, base:word, q:*byte, v:uword, big:int32, dv:word, c:word
-    local digits:word, d:double, isnum:int32
+    local digits:word, d:double, isnum:int32, p0:*byte, sfx:word, n:word, t:*byte
+    p0 := p
     neg := 0
     if p[0] = (43 | 45) then {                 # + -
         if p[0] = 45 then neg := 1
         p +:= 1
     }
     if p[0] = 0 then return 0
+    # [dialect] -unicon: a decimal integer may end in a magnitude suffix
+    # (1k = 1024, 1m = 1024^2, ... 1p = 1024^5); Icon 9.5 has none
+    if icn_compat ~= 0 then {
+        q := p
+        while isdigit(q[0]) ~= 0 do q +:= 1
+        if q > p & q[1] = 0 then {
+            sfx := magnitude(q[0])
+            if sfx > 0 then {
+                n := q - p0                    # the signed digits alone
+                t := stack_alloc(n + 1)
+                memcpy(t, p0, n)
+                t[n] := 0
+                if parse_num_cstr(t, out) = 0 then return 0
+                out[0] := big_shift(out, 10 * sfx)
+                return 1
+            }
+        }
+    }
     # a radix literal: base r digits
     r := &null
     q := p

@@ -274,7 +274,7 @@ procedure .lookup_var(f:*Frame, s:*Desc, res:*Desc) : int32
 end
 
 function .variable
-    local s:Desc, c:*CoExpr, old:*Prog, r:int32
+    local s:Desc, c:*CoExpr, old:*Prog, r:int32, f:*Frame, i:word
     s := get_str(arg(nargs, argv, 0))
     if nargs > 1 & isqual(argv[1]) = 0 & dtype(argv[1]) = T_Coexpr &
             (c := argv[1].v).prog ~= rt_curprog then {
@@ -286,7 +286,24 @@ function .variable
         if r ~= 0 then return S_Ret
         return S_Fail
     }
-    if lookup_var(rt_curframe, s, res) ~= 0 then return S_Ret
+    f := rt_curframe
+    # [dialect] Unicon: variable(s, C, i) looks in the procedure at level i
+    # of the current co-expression (0 the caller of variable, 1 its caller,
+    # as for proc(C, i)); a level that does not exist fails
+    if icn_compat ~= 0 then {
+        i := -1
+        if nargs > 2 & argv[2].dw ~= D_Null then i := get_int(argv[2])
+        if i >= 0 then {
+            while i > 0 do {
+                if /f then return S_Fail
+                f := f.caller
+                i -:= 1
+            }
+            if /f then return S_Fail
+            if /f.proc then return S_Fail
+        }
+    }
+    if lookup_var(f, s, res) ~= 0 then return S_Ret
     return S_Fail
 end
 

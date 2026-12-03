@@ -2854,6 +2854,12 @@ procedure translate_sources(sources)
             nm := if ln[-2:0] == ".u" then ln[1:-2] else if ln[-3:0] == ".u1" then ln[1:-3] else ln
             found := &null
             dirs := [srcdir] ||| library_dirs()
+            # a full path (import of a package names the package's file):
+            # that directory only
+            if nm[1] == "/" then {
+                dirs := [dirname(nm)]
+                nm := basename(nm)
+            }
             # a library's source first, so that it is translated with icnc's
             # predefined symbols (an installation's .u files were translated
             # with the features of its own build); then its ucode
