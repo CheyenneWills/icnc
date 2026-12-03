@@ -23,7 +23,7 @@ HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h ids.h thre
 # into every program as the string icnc_version, and installed beside the
 # runtime so that icnc can tell whether the two match
 version: FORCE
-	@../version.sh > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+	@../version.sh > $@.tmp$$$$ && (cmp -s $@.tmp$$$$ $@ && rm -f $@.tmp$$$$ || mv $@.tmp$$$$ $@)
 
 version.h: version
 	v=$$(cat version) && { echo "#define ICNC_VERSION \"$$v\""; \
@@ -42,7 +42,7 @@ errjump: FORCE
 	   builtin | libc) v=$(ERRJUMP) ;; \
 	   *) echo "ERRJUMP must be auto, builtin or libc" >&2; exit 1 ;; \
 	esac; \
-	echo $$v > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+	echo $$v > $@.tmp$$$$ && (cmp -s $@.tmp$$$$ $@ && rm -f $@.tmp$$$$ || mv $@.tmp$$$$ $@)
 
 # the numbers the compiler and runtime share, for C (from ../compiler/ids.icn)
 ids.h: ../compiler/ids.icn
@@ -60,7 +60,7 @@ threads: FORCE
 	   yes | no) v=$(THREADS) ;; \
 	   *) echo "THREADS must be auto, yes or no" >&2; exit 1 ;; \
 	esac; \
-	echo $$v > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+	echo $$v > $@.tmp$$$$ && (cmp -s $@.tmp$$$$ $@ && rm -f $@.tmp$$$$ || mv $@.tmp$$$$ $@)
 
 threads.h: threads
 	if [ "$$(cat threads)" = yes ]; then echo "#define ICNC_THREADS 1" > $@; else echo "/* no helper threads */" > $@; fi
@@ -104,14 +104,14 @@ builtins.inc: builtins.def arity.h
 # defaults when there is none; regenerated when that Unicon changes
 # which Unicon dialect.inc came from, rewritten only when that changes
 dialect.home: FORCE
-	@echo "$(UNICON_HOME)" > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+	@echo "$(UNICON_HOME)" > $@.tmp$$$$ && (cmp -s $@.tmp$$$$ $@ && rm -f $@.tmp$$$$ || mv $@.tmp$$$$ $@)
 
 dialect.inc: probe/probe.icn probe/dialect.default builtins.def dialect.home $(if $(UNICON_HOME),$(UNICON_HOME)/bin/iconx)
 	@if [ -n "$(UNICON_HOME)" ]; then \
 	   d=$$(mktemp -d) && cp probe/probe.icn $$d/ && \
 	   (cd $$d && "$(UNICON_HOME)/bin/unicon" -s probe.icn > /dev/null 2>&1) && \
-	   (cd $$d && PATH="$(UNICON_HOME)/bin:$$PATH" ./probe $$(sed -n 's/^BI(\(.*\))/\1/p' $(CURDIR)/builtins.def)) > $@.tmp && \
-	   mv $@.tmp $@; s=$$?; rm -rf $$d; exit $$s; \
+	   (cd $$d && PATH="$(UNICON_HOME)/bin:$$PATH" ./probe $$(sed -n 's/^BI(\(.*\))/\1/p' $(CURDIR)/builtins.def)) > $@.tmp$$$$ && \
+	   mv $@.tmp$$$$ $@; s=$$?; rm -rf $$d; exit $$s; \
 	else cp probe/dialect.default $@; echo "dialect.inc: no UNICON_HOME, default settings"; fi
 
 rt_builtin.ll: builtins.inc dialect.inc

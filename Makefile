@@ -35,10 +35,10 @@ all: bin/icnc runtime/icnc.conf
 # the translators icnc uses by default: those the build is configured with
 # (icnc reads icnc.conf beside its runtime; make install copies it)
 runtime/icnc.conf: FORCE
-	@rm -f $@.tmp; touch $@.tmp
-	$(if $(or $(ICON_HOME),$(UNICON_HOME)),@echo "icont=$(or $(ICON_HOME),$(UNICON_HOME))/bin/icont" >> $@.tmp)
-	$(if $(UNICON_HOME),@echo "unicon=$(UNICON_HOME)/bin/unicon" >> $@.tmp)
-	@cmp -s $@.tmp $@ 2>/dev/null && rm -f $@.tmp || mv $@.tmp $@
+	@t=$@.tmp$$$$; : > $$t; \
+	$(if $(or $(ICON_HOME),$(UNICON_HOME)),echo "icont=$(or $(ICON_HOME),$(UNICON_HOME))/bin/icont" >> $$t;) \
+	$(if $(UNICON_HOME),echo "unicon=$(UNICON_HOME)/bin/unicon" >> $$t;) \
+	cmp -s $$t $@ 2>/dev/null && rm -f $$t || mv $$t $@
 
 runtime/librt.bc: FORCE bin/icnc-boot
 	$(MAKE) -s -C runtime librt.bc
