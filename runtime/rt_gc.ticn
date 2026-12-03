@@ -60,6 +60,14 @@ external fprintf(*byte, *byte, ...) : int32
 external stderr : *byte
 external rt_dispatch_signals()
 external rt_cat_reset()
+external rt_cpu_usec() : word           # processor time used (rt_func.c)
+external table_new(int32, *Desc) : *Table
+external table_insert(*Table, *Desc, *Desc)
+external strlen(*byte) : uword
+external cat_spans : word               # concatenation's counters (rt_arith.ticn)
+external cat_inplace : word
+external cat_copies : word
+external cat_copied : word
 external rt_sigpending : uword
 external rt_sighandlers : [65]Desc
 external rt_curframe : *Frame
@@ -82,9 +90,11 @@ global rt_gc_pending:int32, rt_gc_count:word, rt_alloc_str:uword, rt_alloc_blk:u
 global mstack:*MarkItem, msp:uword, mcap:uword
 global rt_roots:[4096]*Desc, rt_nroots:int32
 global markers:[32]Marker, nmarkers:word
+global gc_explicit:word, gc_usec:word   # collections asked for by collect(); time collecting
 
 # the allocation fast path is specialized into each allocator
 inline gc_alloc_z, gc_alloc, objindex, chunk_of
+private statentry
 
 #---------------------------------------------------------------------------
 # The page map.
@@ -700,7 +710,8 @@ procedure .sweep()
 end
 
 procedure .rt_gc_collect(f:*Frame)
-    local it:MarkItem
+    local it:MarkItem, t0:word
+    t0 := rt_cpu_usec()
     rt_gc_pending := 0
     rt_gc_count +:= 1
     if rt_sigpending ~= 0 then rt_dispatch_signals()
@@ -718,9 +729,51 @@ procedure .rt_gc_collect(f:*Frame)
         gc_threshold := DEFTHRESHOLD
         if live_after_gc > DEFTHRESHOLD then gc_threshold := live_after_gc
     }
+    gc_usec +:= rt_cpu_usec() - t0
     if \getenv("ICNC_GCSTATS") then
         fprintf(stderr, "[gc %lld: live %zu KB, heap %zu KB]\n", rt_gc_count,
                 shift_right(live_after_gc, 10), shift_right(heap_bytes, 10))
+end
+
+# a collection asked for by collect()
+procedure .rt_gc_explicit(f:*Frame)
+    gc_explicit +:= 1
+    rt_gc_collect(f)
+end
+
+#---------------------------------------------------------------------------
+# icncstats(): the allocator's and collector's counters, as a table from
+# their names to integers (icnc only: programs test $ifdef _ICNC).
+#---------------------------------------------------------------------------
+
+procedure .statentry(t:*Table, name:*byte, n:word)
+    local k:Desc, v:Desc
+    k.dw := strlen(name)                # a string descriptor for the name
+    k.v := name
+    v.dw := D_Integer
+    v.v := n
+    table_insert(t, k, v)
+end
+
+function .icncstats
+    local t:*Table
+    t := table_new(T_Table, nulldesc)
+    statentry(t, "collections", rt_gc_count)
+    statentry(t, "collections_explicit", gc_explicit)
+    statentry(t, "collect_usec", gc_usec)
+    statentry(t, "heap_bytes", heap_bytes)
+    statentry(t, "live_after_gc", live_after_gc)
+    statentry(t, "allocated_since_gc", bytes_since_gc)
+    statentry(t, "gc_threshold", gc_threshold)
+    statentry(t, "allocated_string_bytes", rt_alloc_str)
+    statentry(t, "allocated_block_bytes", rt_alloc_blk)
+    statentry(t, "cat_spans", cat_spans)
+    statentry(t, "cat_inplace", cat_inplace)
+    statentry(t, "cat_copies", cat_copies)
+    statentry(t, "cat_copied_bytes", cat_copied)
+    res.dw := D_Table
+    res.v := t
+    return S_Ret
 end
 
 procedure .rt_gc_init()

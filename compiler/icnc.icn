@@ -2935,6 +2935,8 @@ procedure copy_source(src, dst, base)
         write(o, "$undef ", s)
         if member(defs, s) then write(o, "$define ", s, " 1")
     }
+    write(o, "$undef _ICNC")
+    write(o, "$define _ICNC 1")               # compiled by icnc (icncstats() ...)
     # typed Icon is kept in .ticn files
     ext := if \opt_sys then ".ticn" else ".icn"
     write(o, "$line 0 \"", base, ext, "\"")

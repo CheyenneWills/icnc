@@ -1,0 +1,26 @@
+# icncstats.icn -- icnc's statistics (icncstats()), the _ICNC symbol and
+# collect()'s arguments; icnc only, so the expected output is kept in
+# icncstats.std
+procedure main()
+    local t, k, s, i, before
+$ifdef _ICNC
+    write("_ICNC is defined")
+$else
+    write("_ICNC is not defined")
+$endif
+    t := icncstats()
+    write("keys: ", *t)
+    every k := !sort(t, 1) do write("  ", left(k[1], 24), type(k[2]))
+    before := t["collections_explicit"]
+    collect()
+    collect(2)
+    collect(3, 100000)
+    t := icncstats()
+    write("explicit collections: ", t["collections_explicit"] - before)
+    before := t["cat_copies"] + t["cat_inplace"] + t["cat_spans"]
+    s := ""
+    every i := 1 to 100 do s ||:= "ab"
+    t := icncstats()
+    write("concatenations counted: ", (t["cat_copies"] + t["cat_inplace"] + t["cat_spans"] - before >= 99, "yes"))
+    write("collections >= 3: ", (t["collections"] >= 3, "yes"))
+end

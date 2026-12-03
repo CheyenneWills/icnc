@@ -6,6 +6,7 @@
 #include "rt.h"
 #include "version.h"
 #include "errjump.h"
+#include <time.h>
 
 /* icnc's version, kept in every compiled program ("strings prog") */
 __attribute__((used)) const char icnc_version[] = "icnc version " ICNC_VERSION;
@@ -33,6 +34,13 @@ rt_error_jump(void)
 }
 #endif
 const word rt_errbuf_size = sizeof(rt_errbuf);
+
+/* processor time used, in microseconds (the collector's statistics) */
+word
+rt_cpu_usec(void)
+{
+    return (word)((double)clock() * 1e6 / CLOCKS_PER_SEC);
+}
 
 /* the text of &version (rt_keyword.ticn), in Icon's form */
 const char *rt_version_text = "Icon/LLVM stackless compiler (icnc), Version " ICNC_VERSION_NUMBER;

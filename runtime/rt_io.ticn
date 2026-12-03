@@ -51,6 +51,7 @@ external rt_outstr(*byte, *Desc)
 external rt_cname(*Desc) : *byte
 external rt_strdup(*byte, word) : Desc
 external rt_gc_collect(*Frame)
+external rt_gc_explicit(*Frame)
 external rt_special_write(*File, *byte, word)
 external rt_special_reads(*File, word, *Desc) : int32
 external rt_special_open_p(*Desc, *byte, int32, *Desc, *Desc) : int32
@@ -382,8 +383,15 @@ end
 # collect(): safe right here -- a built-in's arguments are copies of
 # values that also live in frame slots or globals, so the roots
 # reachable from the current frame are still exact
+# collect(region, n): region 0 (all), 1 (static), 2 (string) or 3 (block),
+# and n bytes wanted free; the heap grows as needed, so it does not fail
 function .collect
-    rt_gc_collect(rt_curframe)
+    local region:word
+    region := 0
+    if nargs > 0 & argv[0].dw ~= D_Null then region := get_int(argv[0])
+    if region < 0 | region > 3 then rt_error(205, argv[0])
+    if nargs > 1 & argv[1].dw ~= D_Null & get_int(argv[1]) < 0 then rt_error(205, argv[1])
+    rt_gc_explicit(rt_curframe)
     res[0] := nulldesc
     return S_Ret
 end

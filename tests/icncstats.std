@@ -1,0 +1,18 @@
+_ICNC is defined
+keys: 13
+  allocated_block_bytes   integer
+  allocated_since_gc      integer
+  allocated_string_bytes  integer
+  cat_copied_bytes        integer
+  cat_copies              integer
+  cat_inplace             integer
+  cat_spans               integer
+  collect_usec            integer
+  collections             integer
+  collections_explicit    integer
+  gc_threshold            integer
+  heap_bytes              integer
+  live_after_gc           integer
+explicit collections: 3
+concatenations counted: yes
+collections >= 3: yes

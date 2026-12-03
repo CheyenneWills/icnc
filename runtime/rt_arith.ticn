@@ -22,6 +22,7 @@ external pattern_cat(*Desc, *Desc, *Desc)
 $define D_Pattern 16rB000000000000023
 
 global cat_end:*byte, cat_limit:*byte     # the last concatenation's buffer
+global cat_spans:word, cat_inplace:word, cat_copies:word, cat_copied:word   # icncstats()
 
 #---------------------------------------------------------------------------
 # Descriptors.
@@ -328,6 +329,7 @@ procedure .op_cat(res:*Desc, a:*Desc, b:*Desc) : int32
     if \cat_end & xend = cat_end & cat_end + y.dw <= cat_limit then {
         memcpy(cat_end, y.v, y.dw)
         cat_end +:= y.dw
+        cat_inplace +:= 1
         res.dw := n
         res.v := x.v
         return S_Ret
@@ -337,6 +339,8 @@ procedure .op_cat(res:*Desc, a:*Desc, b:*Desc) : int32
     p := rt_alloc_atomic(cap)
     memcpy(p, x.v, x.dw)
     memcpy(p + x.dw, y.v, y.dw)
+    cat_copies +:= 1
+    cat_copied +:= n
     cat_end := p + n
     cat_limit := p + cap
     res.dw := n
