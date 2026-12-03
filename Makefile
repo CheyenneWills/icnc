@@ -47,8 +47,13 @@ runtime/librt.bc: FORCE bin/icnc-boot
 runtime/version: FORCE
 	$(MAKE) -s -C runtime version
 
-compiler/version.icn: runtime/version
-	echo "\$$define ICNC_VERSION \"$$(cat runtime/version)\"" > $@
+# how &error's conversions jump (runtime/Makefile, ERRJUMP)
+runtime/errjump: FORCE
+	$(MAKE) -s -C runtime errjump
+
+compiler/version.icn: runtime/version runtime/errjump
+	{ echo "\$$define ICNC_VERSION \"$$(cat runtime/version)\""; \
+	  echo "\$$define ICNC_ERRJUMP \"$$(cat runtime/errjump)\""; } > $@
 
 bin/icnc-boot: compiler/icnc.icn compiler/sysgen.icn compiler/version.icn
 	mkdir -p bin
@@ -86,7 +91,7 @@ DOCDIR ?= $(PREFIX)/share/doc/icnc
 install: bin/icnc runtime/icnc.conf
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DOCDIR)"
 	install -m 755 bin/icnc "$(DESTDIR)$(BINDIR)/icnc"
-	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version "$(DESTDIR)$(LIBDIR)/"
+	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version runtime/errjump "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 runtime/icnc.conf "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 README.md LICENSE HISTORY.md MAINTAINING.md "$(DESTDIR)$(DOCDIR)/"
 

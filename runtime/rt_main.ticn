@@ -157,7 +157,7 @@ global k_trace:word, k_error:word, k_dump:word, k_level:word
 global k_input:Desc, k_output:Desc, k_errout:Desc
 global k_current:*CoExpr, k_main:*CoExpr, rt_curframe:*Frame
 global serial_list:word, serial_set:word, serial_table:word, serial_coexpr:word, serial_record:word
-global rt_errbuf:[5]*byte              # compiled code's setjmp buffer (&error)
+external rt_error_jump()               # back to compiled code's setjmp (&error; rt_func.c)
 global rt_errnum:int32, rt_errval:Desc, rt_haserrval:int32
 global rt_sigpending:uword, rt_sighandlers:[65]Desc
 global top:Frame, topres:[2]Desc       # the frame main() returns to
@@ -244,7 +244,7 @@ procedure .rt_error(n:int32, offending:*Desc)
             rt_haserrval := 1
             rt_errval := offending
         }
-        sjlj_longjmp(rt_errbuf)
+        rt_error_jump()
     }
     fflush(stdout)
     if \(ofile := k_output.v) then fflush(ofile.fp)

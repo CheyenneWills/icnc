@@ -5,9 +5,34 @@
  */
 #include "rt.h"
 #include "version.h"
+#include "errjump.h"
 
 /* icnc's version, kept in every compiled program ("strings prog") */
 __attribute__((used)) const char icnc_version[] = "icnc version " ICNC_VERSION;
+
+/*
+ * &error: compiled code sets rt_errbuf on entry to each step (icnc.icn,
+ * ERRJUMP), and rt_error (rt_main.ticn) converts an error to failure by
+ * jumping back through rt_error_jump.  builtin: LLVM's sjlj intrinsics,
+ * whose buffer is five words; libc: _setjmp and _longjmp.
+ */
+#ifdef ICNC_ERRJUMP_LIBC
+# include <setjmp.h>
+jmp_buf rt_errbuf;
+__attribute__((noreturn)) void
+rt_error_jump(void)
+{
+    _longjmp(rt_errbuf, 1);
+}
+#else
+void *rt_errbuf[5];
+__attribute__((noreturn)) void
+rt_error_jump(void)
+{
+    __builtin_longjmp(rt_errbuf, 1);
+}
+#endif
+const word rt_errbuf_size = sizeof(rt_errbuf);
 
 /* the text of &version (rt_keyword.ticn), in Icon's form */
 const char *rt_version_text = "Icon/LLVM stackless compiler (icnc), Version " ICNC_VERSION_NUMBER;

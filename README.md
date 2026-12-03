@@ -101,6 +101,7 @@ with a reference Icon and Unicon.  Say which ones in `config.mk` (copy
 | `UNICON_HOME` | Unicon: likewise, with `bin/unicon`, `bin/icont` and `bin/iconx` |
 | `ICON_TESTS`, `UNICON_TESTS` | the test suites (`tests/general`), when they are not under the homes above |
 | `ICON_IPL` | Arizona Icon's library (`ipl`), likewise |
+| `ERRJUMP` | how `&error` converts an error to failure: `builtin` (LLVM's intrinsics, x86-64 only), `libc` (portable) or `auto` (the default: `builtin` on x86-64, `libc` elsewhere) |
 
 Unset, the tools on `PATH` are used.  The bootstrap uses `ICON_HOME`'s
 `icont` and `iconx` if it is set, otherwise `UNICON_HOME`'s.  Nothing about

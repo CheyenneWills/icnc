@@ -13,3 +13,8 @@ UNICON_HOME = /path/to/unicon
 # ICON_TESTS = /path/to/icon/tests/general
 # UNICON_TESTS = /path/to/unicon/tests/general
 # ICON_IPL = /path/to/icon/ipl
+
+# How a run-time error converted to failure (&error) jumps back to compiled
+# code: builtin (LLVM's intrinsics; fast, x86-64 only), libc (the C
+# library's _setjmp/_longjmp; portable) or auto (builtin on x86-64, else libc)
+# ERRJUMP = auto

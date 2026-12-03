@@ -42,7 +42,8 @@ external k_current : *CoExpr
 external k_main : *CoExpr
 external serial_coexpr : word
 external rt_curframe : *Frame
-external rt_errbuf : [5]*byte
+external rt_errbuf : [5]*byte          # its size depends on ERRJUMP (rt_func.c)
+external rt_errbuf_size : word
 external rt_fatal(*byte) : noreturn
 external rt_alloc_frame(uword) : *Frame
 external rt_alloc_frame_z(uword, uword) : *Frame
@@ -829,10 +830,11 @@ procedure .nest_step(f:*Frame)
 end
 
 procedure .rt_callproc(proc:*Desc, n:int32, args:*Desc, res:*Desc) : int32
-    local outer:*Frame, eb:[5]*byte, level:word, ns:word, s:*Frame, i:word, f:*Frame
+    local outer:*Frame, eb:*byte, level:word, ns:word, s:*Frame, i:word, f:*Frame
     local sig:word, r:Desc
     outer := rt_curframe
-    memcpy(eb, rt_errbuf, 5 * WordSize)
+    eb := stack_alloc(rt_errbuf_size)
+    memcpy(eb, rt_errbuf, rt_errbuf_size)
     level := k_level
     ns := n + 3
     s := rt_alloc_frame(FRAME_SLOTS + ns * sizeof(Desc))
@@ -857,7 +859,7 @@ procedure .rt_callproc(proc:*Desc, n:int32, args:*Desc, res:*Desc) : int32
     r := s.slots[n + 1]
     rt_curframe := outer
     k_level := level
-    memcpy(rt_errbuf, eb, 5 * WordSize)
+    memcpy(rt_errbuf, eb, rt_errbuf_size)
     if sig = S_Fail then return S_Fail
     if \res then deref(r, res)
     return S_Ret

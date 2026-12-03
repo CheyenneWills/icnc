@@ -31,3 +31,5 @@ __pycache__/
 /runtime/version.h
 /compiler/version.icn
 /runtime/dialect.home
+/runtime/errjump
+/runtime/errjump.h

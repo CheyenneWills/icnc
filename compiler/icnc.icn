@@ -165,6 +165,14 @@ procedure check_version()
             write(&errout, "icnc: warning: the runtime in ", home, " is version ", v,
                   ", but icnc is version ", ICNC_VERSION)
     }
+    # &error's jumps must be made the same way on both sides
+    if f := open(home || "/errjump") then {
+        v := read(f)
+        close(f)
+        if \v ~== ICNC_ERRJUMP then
+            write(&errout, "icnc: warning: the runtime in ", home, " converts errors with ", v,
+                  ", but icnc with ", ICNC_ERRJUMP, " (rebuild both with the same ERRJUMP)")
+    }
 end
 
 procedure usage()
@@ -2479,12 +2487,18 @@ procedure finish()
         # &error: run-time errors become failure.  A cheap sjlj setjmp point
         # per step; a converted error longjmps here and fails (failure
         # handling depends only on the frame's control stack).
-        put(lines, "  %ejfa = call ptr @llvm.frameaddress.p0(i32 0)")
-        put(lines, "  store ptr %ejfa, ptr @rt_errbuf, align 8")
-        put(lines, "  %ejss = call ptr @llvm.stacksave.p0()")
-        put(lines, "  %ejb2 = getelementptr inbounds [5 x ptr], ptr @rt_errbuf, i64 0, i64 2")
-        put(lines, "  store ptr %ejss, ptr %ejb2, align 8")
-        put(lines, "  %ejr = call i32 @llvm.eh.sjlj.setjmp(ptr @rt_errbuf)")
+        # [build] ERRJUMP (runtime/Makefile): LLVM's sjlj intrinsics only
+        # work on x86-64; elsewhere the C library's _setjmp
+        if ICNC_ERRJUMP == "libc" then
+            put(lines, "  %ejr = call i32 @_setjmp(ptr @rt_errbuf) returns_twice")
+        else {
+            put(lines, "  %ejfa = call ptr @llvm.frameaddress.p0(i32 0)")
+            put(lines, "  store ptr %ejfa, ptr @rt_errbuf, align 8")
+            put(lines, "  %ejss = call ptr @llvm.stacksave.p0()")
+            put(lines, "  %ejb2 = getelementptr inbounds [5 x ptr], ptr @rt_errbuf, i64 0, i64 2")
+            put(lines, "  store ptr %ejss, ptr %ejb2, align 8")
+            put(lines, "  %ejr = call i32 @llvm.eh.sjlj.setjmp(ptr @rt_errbuf)")
+        }
         put(lines, "  %ejz = icmp eq i32 %ejr, 0")
         put(lines, "  br i1 %ejz, label %entry2, label %efail0")
         put(lines, "entry2:")
@@ -2706,6 +2720,7 @@ procedure runtime_decls()
        "declare ptr @llvm.frameaddress.p0(i32)",
        "declare ptr @llvm.stacksave.p0()",
        "declare i32 @llvm.eh.sjlj.setjmp(ptr)",
+       "declare i32 @_setjmp(ptr) returns_twice",
        "@nulldesc = external constant %Desc",
        "@rt_kv_subject = external constant %Desc",
        "@rt_kv_pos = external constant %Desc",

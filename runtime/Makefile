@@ -16,7 +16,7 @@ ISRCS   = rt_table.ticn rt_list.ticn rt_gc.ticn rt_arith.ticn rt_struct.ticn rt_
 .PRECIOUS: %.ll
 IBCS    = $(ISRCS:.ticn=.bc)
 ICNC_SYS = ../bin/icnc-boot
-HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h
+HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h
 
 
 # icnc's version (../version.sh), rewritten only when it changes: built
@@ -29,7 +29,25 @@ version.h: version
 	v=$$(cat version) && { echo "#define ICNC_VERSION \"$$v\""; \
 	   echo "#define ICNC_VERSION_NUMBER \"$${v#v}\""; } > $@
 
-librt.bc: version $(BCS) $(IBCS)
+# how a run-time error converted to failure (&error) jumps back to the
+# compiled code: builtin, LLVM's setjmp intrinsics (fast; x86-64 only, other
+# targets silently miscompile them), or libc, the C library's _setjmp and
+# _longjmp (portable).  auto: builtin on x86-64, libc elsewhere.  The result
+# is remembered (errjump), so builds icnc starts keep it; ERRJUMP=auto
+# chooses again.
+ERRJUMP ?= $(or $(shell cat errjump 2>/dev/null),auto)
+errjump: FORCE
+	@case "$(ERRJUMP)" in \
+	   auto) case "$$($(CC) -dumpmachine)" in x86_64-* | amd64-*) v=builtin ;; *) v=libc ;; esac ;; \
+	   builtin | libc) v=$(ERRJUMP) ;; \
+	   *) echo "ERRJUMP must be auto, builtin or libc" >&2; exit 1 ;; \
+	esac; \
+	echo $$v > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
+
+errjump.h: errjump
+	echo "#define ICNC_ERRJUMP_$$(tr a-z A-Z < errjump) 1" > $@
+
+librt.bc: version errjump $(BCS) $(IBCS)
 	llvm-link $(BCS) $(IBCS) -o $@
 
 %.ll: %.ticn rt_types.ticn $(ICNC_SYS)
@@ -78,7 +96,7 @@ dialect.inc: probe/probe.icn probe/dialect.default builtins.def dialect.home $(i
 rt_builtin.ll: builtins.inc dialect.inc
 
 clean:
-	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h dialect.home
+	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h dialect.home
 
 FORCE:
 .PHONY: clean FORCE
