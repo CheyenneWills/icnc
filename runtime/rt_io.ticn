@@ -22,6 +22,11 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_cmd_found(*byte) : int32      # open() of a pipe, Unicon (rt_posix.c, rt_helper.c)
+external rt_stream_peek(*File) : int32
+external rt_io_submit(int32, *File, word, *CoExpr) : int32
+external rt_errnum : int32
+external rt_haserrval : int32
 external rt_proc_status(int32, int32) : word   # system() and close() results (rt_func.c)
 external rt_io_waiter() : *CoExpr        # process operations on helpers (rt_thread.ticn)
 external rt_io_park(*Desc)
@@ -56,7 +61,8 @@ external system(*byte) : int32
 external remove(*byte) : int32
 external usleep(uword) : int32
 external exit(int32) : noreturn
-external __errno_location() : *int32
+external rt_errno() : int32               # C's errno (rt_func.c)
+external k_errno : word
 external rt_outstr(*byte, *Desc)
 external rt_cname(*Desc) : *byte
 external rt_strdup(*byte, word) : Desc
@@ -222,7 +228,7 @@ function .reads
         # a socket returns what has arrived, up to n bytes
         repeat {
             r := read(f.fd, buf, n)
-            if r >= 0 | __errno_location()[0] ~= EINTR then break
+            if r >= 0 | rt_errno() ~= EINTR then break
         }
         if r <= 0 then return S_Fail
         mkstr(res, buf, r)
@@ -254,7 +260,7 @@ end
 
 function .open
     local name:Desc, mode:Desc, st:word, app:word, creat:word, pipe:word, untrans:word
-    local i:word, c:word, m:*byte, cname:*byte, fp:*byte, d:*byte, f:*File, mp:*byte, t:word
+    local i:word, c:word, m:*byte, cname:*byte, fp:*byte, d:*byte, f:*File, mp:*byte, t:word, r:int32
     name := get_str(arg(nargs, argv, 0))
     if nullarg(nargs, argv, 1) ~= 0 then mkstr(mode, "r", 1) else mode := get_str(argv[1])
     # [dialect] Icon 9.5 has no network (n), messaging (m), DBM (d) or SQL
@@ -295,9 +301,16 @@ function .open
     } else if iand(st, Fs_Write) ~= 0 then m := "w"
     else m := "r"
     cname := rt_cname(name)
+    k_errno := 0                                # (Unicon's &errno: set by each open)
     if pipe ~= 0 then {
         if st = Fs_Read + Fs_Write then rt_error(209, mode)
         fflush(stdout)
+        # [dialect] Unicon's open of a pipe fails, without a run-time
+        # error, when the command's first word is not a program on PATH
+        # (1050, rt_cmd_found); and a read pipe waits for the command's
+        # first byte: with none, it fails when the command has finished,
+        # 1053 if it exited with 0, else 1050 (below)
+        if icn_compat ~= DIALECT_ICON & rt_cmd_found(cname) = 0 then return pipe_fails(1050)
         if iand(st, Fs_Write) ~= 0 then fp := popen(cname, "w") else fp := popen(cname, "r")
     } else {
         # a directory opened for reading yields its entries (Icon's fsys.r)
@@ -310,12 +323,39 @@ function .open
         }
         fp := fopen(cname, m)
     }
-    if /fp then return S_Fail
+    if /fp then {
+        k_errno := rt_errno()                   # (Unicon's &errno)
+        return S_Fail
+    }
     if pipe ~= 0 then st := ior(st, Fs_Pipe)
     if untrans ~= 0 then st := ior(st, Fs_Untrans)
     f := newfile(fp, name, st, fileno(fp))
+    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & iand(st, Fs_Write) = 0 then {
+        # with threads, the wait for the first byte is the poll helper's
+        t := rt_io_waiter()
+        if \t & rt_io_stream(f) ~= 0 & rt_io_submit(IO_PEEK, f, 0, t) ~= 0 then {
+            mkptr(res, D_File, f)               # (keeps f while the thread waits)
+            rt_io_park(res)
+            return S_Block
+        }
+    }
+    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & iand(st, Fs_Write) = 0 & rt_stream_peek(f) = 0 then {
+        rt_stream_close(f)
+        r := pclose(fp)
+        f.fp := &null
+        f.status := 0
+        if r = 0 then return pipe_fails(1053) else return pipe_fails(1050)
+    }
     mkptr(res, D_File, f)
     return S_Ret
+end
+
+# open() of a pipe fails as Unicon's does: &errornumber is set, but it is
+# not a run-time error
+procedure .pipe_fails(n:int32) : int32
+    rt_errnum := n
+    rt_haserrval := 0
+    return S_Fail
 end
 
 function .close

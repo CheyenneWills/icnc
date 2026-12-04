@@ -100,6 +100,7 @@ $define IO_READS                2       # reads(f, n)
 $define IO_WAITPID              3       # wait(pid): waitpid
 $define IO_SYSTEM               4       # system(cmd)
 $define IO_PCLOSE               5       # close() of a pipe: pclose
+$define IO_PEEK                 6       # open() of a pipe (Unicon): its first byte
 
 # a Proc's flags (rt.h PF_Raw 1, PF_Extern 2)
 $define PF_Icon                 4       # a built-in Arizona Icon 9.5 has

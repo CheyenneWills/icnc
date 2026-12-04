@@ -248,6 +248,17 @@ semantics (exit 6 is 1536) and the exit status, or the signal, under
 Unicon's (icnc gave -1 for a killed command).  `tests/procstatus.icn`
 (Icon) and `tests/threadproc.icn` (Unicon, with threads) check them.
 
+Unicon's `open()` of a pipe reads ahead: it fails, without a run-time
+error, when the command's first word (up to a space; a word with a `/` is
+not checked) is not a program on `PATH` (`&errornumber` 1050), and a read
+pipe waits for the command's first byte; with none, it fails once the
+command has finished, 1053 if it exited with 0, else 1050.  icnc does the
+same under Unicon semantics (`tests/pipeopen.icn`; Icon opens such pipes
+normally, `tests/procstatus.icn`).  The first byte is waited for in the
+file's own buffer: with threads, by the poll helper (operation `IO_PEEK`,
+which leaves the byte in the buffer), and a command that wrote nothing is
+closed by a pool thread, since `pclose` waits for it.
+
 The pool's first job can now start the helpers, so the poll helper may
 run with no stream to wait on: its `poll` array is now sized for the wake
 pipe alone (a crash found by `threadproc`).

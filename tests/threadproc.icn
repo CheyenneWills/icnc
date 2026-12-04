@@ -1,6 +1,7 @@
 # threadproc.icn -- waiting for processes in a thread (system(), close()
-# of a pipe, wait()) does not stop the other threads; and the results are
-# as without threads
+# of a pipe, wait(), and open() of a pipe, which waits for the command's
+# first byte) does not stop the other threads; and the results are as
+# without threads
 global result
 procedure sys()
     result := system("sleep 1; exit 3")
@@ -17,13 +18,22 @@ procedure waiter()
     result := wait(pid)
     result ?:= (tab(upto(' ')), tab(0))        # without the process id
 end
+procedure opener()
+    local p
+    p := open("sleep 1; echo late", "p")
+    result := read(p)
+    close(p)
+end
+procedure silent()
+    result := (open("sleep 1", "p"), "opened") | ("fails " || &errornumber)
+end
 procedure main()
     local w0, n, alone, f, t
     n := 0
     w0 := msnow()
     while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
     alone := n / real(msnow() - w0)
-    every f := sys | pipe | waiter do {
+    every f := sys | pipe | waiter | opener | silent do {
         result := &null
         t := spawn(create f())
         n := 0

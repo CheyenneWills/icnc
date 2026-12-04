@@ -112,6 +112,13 @@ rt_isdir(const char *name)
     return stat(name, &sb) == 0 && S_ISDIR(sb.st_mode);
 }
 
+/* errno, for typed Icon (errno is a macro) */
+int
+rt_errno(void)
+{
+    return errno;
+}
+
 /* the result of system() (op IO_SYSTEM) or of close() of a pipe
  * (IO_PCLOSE) from the command's wait status st.  close(): the exit
  * status's byte, 0 when the command was killed, in Icon and Unicon alike.

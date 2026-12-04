@@ -49,6 +49,7 @@ volatile int rt_io_ready; /* finished jobs are waiting (read at safe points) */
 /* the waiting thread's read is finished (rt_thread.ticn) */
 void rt_io_finish(void *thread, int ok, const char *buf, word len, int err);
 void rt_io_finish_int(void *thread, int ok, word v, int err);
+void rt_io_finish_open(void *thread, File *f, int ok, int st);
 extern volatile int rt_gc_pending;
 extern word k_errno;
 
@@ -312,6 +313,25 @@ rt_stream_ready(File *f, word want, Desc *out)
     return 1;
 }
 
+/* open() of a pipe, Unicon semantics (rt_io.ticn): wait for the command's
+ * first byte, keeping it in the stream's buffer; 0 if there is none */
+int
+rt_stream_peek(File *f)
+{
+    int fd;
+    IoBuf *q;
+    classify(f);
+    fd = stream_fd(f);
+    if (fd < 0 || !(f->status & Fs_IoStream)) {
+        return 1;
+    }
+    q = iobuf(f, fd);
+    while (q->end == q->start && !q->eof) {
+        fill(q, fd);
+    }
+    return q->end > q->start;
+}
+
 /* does a read of stream f have data (or end of file) waiting in its
  * buffer? (select) */
 int
@@ -360,6 +380,7 @@ typedef struct Job {
     int sock, untrans;
     size_t want; /* reads(): at most this many bytes */
     void *thread;
+    File *file;  /* IO_PEEK: the file being opened */
     word pid;    /* IO_WAITPID: the process, the options */
     int opts;
     char *cmd;   /* IO_SYSTEM: the command (a copy) */
@@ -456,6 +477,11 @@ static void
 perform(Job *j)
 {
     errno = 0;
+    if (j->op == IO_PEEK) { /* the command wrote nothing: its status */
+        j->ival = pclose(j->fp);
+        j->ok = 0;
+        return;
+    }
     if (j->op == IO_WAITPID) {
         int status = 0;
         pid_t w;
@@ -526,8 +552,15 @@ try_stream(Job *j)
 {
     char *p;
     size_t n;
-    int r = j->op == IO_LINE ? take_line(j->q, j->untrans, &p, &n)
-                             : take_bytes(j->q, j->sock, j->want, &p, &n);
+    int r;
+    if (j->op == IO_PEEK) { /* the first byte stays in the buffer */
+        if (j->q->end > j->q->start) {
+            j->ok = 1;
+            return 1;
+        }
+        return j->q->eof ? 2 : 0; /* none: a pool thread closes the pipe */
+    }
+    r = j->op == IO_LINE ? take_line(j->q, j->untrans, &p, &n) : take_bytes(j->q, j->sock, j->want, &p, &n);
     if (r == 0) {
         return 0;
     }
@@ -565,7 +598,8 @@ poll_helper(void *arg)
                 prev = j;
                 continue;
             }
-            if (try_stream(j)) {
+            int r;
+            if ((r = try_stream(j))) {
                 if (prev) {
                     prev->next = next;
                 } else {
@@ -574,7 +608,18 @@ poll_helper(void *arg)
                 if (streams_tail == j) {
                     streams_tail = prev;
                 }
-                finish(j);
+                if (r == 2) { /* pclose waits for the command: the pool's */
+                    j->next = NULL;
+                    if (todo_tail) {
+                        todo_tail->next = j;
+                    } else {
+                        todo = j;
+                    }
+                    todo_tail = j;
+                    pthread_cond_signal(&work);
+                } else {
+                    finish(j);
+                }
                 next = streams; /* a later job on the file is now first */
                 prev = NULL;
                 n = 0;
@@ -756,6 +801,7 @@ rt_io_submit(int op, File *f, word n, void *thread)
     j->untrans = (f->status & Fs_Untrans) != 0;
     j->want = (size_t)n;
     j->thread = thread;
+    j->file = f;
     if (rt_io_stream(f)) {
         j->stream = 1;
         j->fd = stream_fd(f);
@@ -834,7 +880,14 @@ rt_io_poll(void)
         pthread_mutex_lock(&mu);
         npending--;
         pthread_mutex_unlock(&mu);
-        if (j->isint) {
+        if (j->op == IO_PEEK) {
+            if (!j->ok && j->fd < nbufs && bufs[j->fd] && bufs[j->fd]->owner == j->file) {
+                free(bufs[j->fd]->b); /* (the pipe is closed: not by its FILE) */
+                free(bufs[j->fd]);
+                bufs[j->fd] = NULL;
+            }
+            rt_io_finish_open(j->thread, j->file, j->ok, (int)j->ival);
+        } else if (j->isint) {
             rt_io_finish_int(j->thread, j->ok, rt_proc_status(j->op, (int)j->ival), j->err);
         } else {
             rt_io_finish(j->thread, j->ok, j->buf, (word)j->len, j->err);

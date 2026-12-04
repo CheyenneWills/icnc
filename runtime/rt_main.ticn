@@ -131,6 +131,8 @@ const errtab:[]ErrEnt
     1046, "bad umask permission string"
     1047, "unknown protocol"
     1048, "unbuffered read or select() on a buffered file"
+    1050, "command not found"
+    1053, "empty pipe"
     1100, "SQL database expected"
     1201, "bad URI"
     1208, "messaging file expected"

@@ -1,0 +1,35 @@
+# pipeopen.icn -- Unicon's open() of a pipe: it fails, without a run-time
+# error, when the command's first word (up to a space, and without a '/')
+# is not a program on PATH (1050), and for a command with no output, when
+# the command has finished: 1053 if it exited with 0, else 1050.  It waits
+# for the first byte; a write pipe has only the first check
+procedure main()
+    local f, s
+    every s := "echo hi" | "true" | "false" | "exit 0" | "nosuch_cmd_xyz" |
+               "cd /tmp; echo x" | "FOO=1 echo x" | "  echo x" | "echo;" |
+               "echo x; nosuch_cmd_xyz" | "echo x >&2" | "sleep 1; echo late" |
+               "sh -c 'exit 0'" | "sh -c 'exit 3'" | "sh -c 'kill -9 $$'" |
+               "/no/such/prog" | "/bin/echo x" | "nosuch>/dev/null; echo y" |
+               "echo>/dev/null; echo y" | "" do {
+        f := &null
+        f := open(s, "p")
+        if \f then
+            write(left(image(s), 28), "opened  read: ", image(read(f)) | "none",
+                  "  close: ", close(f))
+        else
+            write(left(image(s), 28), "fails ", &errornumber, " &errno ", &errno)
+    }
+    every s := "nosuch_cmd_xyz" | "true" | "cat >/dev/null" do {
+        f := &null
+        f := open(s, "pw")
+        write(left(image(s), 28), "pw: ", if \f then "opened" else "fails " || &errornumber)
+        close(\f)
+    }
+    &error := 5
+    open("nosuch_cmd_xyz", "p")
+    write("not a run-time error: &error = ", &error)
+    open("/no/such/file")
+    write("a failed open sets &errno: ", &errno)
+    close(open("/dev/null"))
+    write("and an open that succeeds resets it: ", &errno)
+end

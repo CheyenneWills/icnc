@@ -431,6 +431,61 @@ FUNC(exec)
     SYSFAIL();
 }
 
+/* open() of a pipe, Unicon semantics (rt_io.ticn): is the command's first
+ * word, up to the first space, a program on PATH?  A word with a '/' is
+ * not checked.  As Unicon decides it, shell syntax there (a built-in, an
+ * assignment, a quote, a leading space, "echo;") is "command not found" */
+static int
+is_program(const char *path)
+{
+    struct stat sb;
+    return stat(path, &sb) == 0 && S_ISREG(sb.st_mode) && access(path, X_OK) == 0;
+}
+
+int
+rt_cmd_found(const char *cmd)
+{
+    const char *sp = strchr(cmd, ' '), *path, *p;
+    size_t n = sp ? (size_t)(sp - cmd) : strlen(cmd);
+    char *w, *buf;
+    int found = 0;
+    if (n == 0 || !(w = malloc(n + 1))) {
+        return 0;
+    }
+    memcpy(w, cmd, n);
+    w[n] = 0;
+    if (strchr(w, '/')) {
+        free(w);
+        return 1;
+    }
+    path = getenv("PATH");
+    if (!path) {
+        path = "/bin:/usr/bin";
+    }
+    for (p = path; !found; p++) {
+        const char *e = strchr(p, ':');
+        size_t dl = e ? (size_t)(e - p) : strlen(p);
+        if (!(buf = malloc(dl + n + 2))) {
+            break;
+        }
+        if (dl == 0) {
+            strcpy(buf, w); /* an empty entry is the current directory */
+        } else {
+            memcpy(buf, p, dl);
+            buf[dl] = '/';
+            strcpy(buf + dl + 1, w);
+        }
+        found = is_program(buf);
+        free(buf);
+        if (!e) {
+            break;
+        }
+        p = e;
+    }
+    free(w);
+    return found;
+}
+
 /* wait()'s result for process w with status (also made by the helper
  * that waits, rt_helper.c) */
 void

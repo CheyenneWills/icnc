@@ -11,4 +11,7 @@ procedure main()
         read(f)
         write(left(s, 20), "close: ", close(f))
     }
+    # Icon (unlike Unicon, pipeopen.icn) opens a command with no output
+    every s := "true" | "exit 3" do
+        write(left(s, 20), "open: ", if f := open(s, "p") then "ok, close: " || close(f) else "fails")
 end

@@ -46,6 +46,8 @@ record .Cv(mtx:word, head:*CoExpr, tail:*CoExpr)
 record .Timespec(sec:word, nsec:word)
 signature .Marker()
 
+external rt_errnum : int32                     # &errornumber (rt_main.ticn)
+external rt_haserrval : int32
 external k_current : *CoExpr
 external k_main : *CoExpr
 external k_subject : Desc
@@ -267,6 +269,21 @@ end
 procedure .rt_io_park(res:*Desc)
     curthread.wkind := W_Io
     curthread.wdest := res
+end
+
+# a helper finished thread t's open() of a pipe (Unicon semantics,
+# rt_io.ticn): the command wrote its first byte, or it finished with
+# status st and wrote nothing (the pipe is closed)
+procedure .rt_io_finish_open(t:*CoExpr, f:*File, ok:int32, st:int32)
+    if ok ~= 0 then {
+        wake(t, S_Ret, t.wdest[0])              # (open put the file there)
+        return
+    }
+    f.fp := &null
+    f.status := 0
+    if st = 0 then rt_errnum := 1053 else rt_errnum := 1050
+    rt_haserrval := 0
+    wake(t, S_Fail, &null)
 end
 
 # a helper finished thread t's process operation: an integer result
