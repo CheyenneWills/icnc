@@ -254,6 +254,34 @@ procedure .rt_io_handoff(op:int32, f:*File, n:word, res:*Desc) : int32
     return 1
 end
 
+# the running thread, if it can wait for a helper (the program has
+# threads, and no runtime code is suspended on the native stack); null to
+# do the operation directly (process operations, doc/threads.md stage 4)
+procedure .rt_io_waiter() : *CoExpr
+    if /curthread | rt_ncallproc ~= 0 then return &null
+    return curthread
+end
+
+# the running thread waits for the helper it handed an operation to (its
+# built-in then returns S_Block)
+procedure .rt_io_park(res:*Desc)
+    curthread.wkind := W_Io
+    curthread.wdest := res
+end
+
+# a helper finished thread t's process operation: an integer result
+procedure .rt_io_finish_int(t:*CoExpr, ok:int32, v:word, err:int32)
+    local d:Desc
+    if ok ~= 0 then {
+        d.dw := D_Integer
+        d.v := v
+        wake(t, S_Ret, d)
+    } else {
+        if err ~= 0 then k_errno := err
+        wake(t, S_Fail, &null)
+    }
+end
+
 # a helper finished thread t's read (called by rt_io_poll on the main
 # thread): its result becomes a string here
 procedure .rt_io_finish(t:*CoExpr, ok:int32, buf:*byte, len:word, err:int32)

@@ -1,0 +1,44 @@
+# threadproc.icn -- waiting for processes in a thread (system(), close()
+# of a pipe, wait()) does not stop the other threads; and the results are
+# as without threads
+global result
+procedure sys()
+    result := system("sleep 1; exit 3")
+end
+procedure pipe()
+    local p
+    p := open("echo hi; sleep 1; exit 5", "p")
+    read(p)
+    result := close(p)
+end
+procedure waiter()
+    local pid
+    if (pid := fork()) = 0 then exec("/bin/sh", "sh", "-c", "sleep 1; exit 7")
+    result := wait(pid)
+    result ?:= (tab(upto(' ')), tab(0))        # without the process id
+end
+procedure main()
+    local w0, n, alone, f, t
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+    every f := sys | pipe | waiter do {
+        result := &null
+        t := spawn(create f())
+        n := 0
+        w0 := msnow()
+        until \result do { n +:= 1; every 1 to 200 }
+        wait(t)
+        write(image(f), ": ", image(result), "; kept computing: ",
+              if n / real(msnow() - w0) > alone / 4 then "yes" else "no")
+    }
+    f := open("echo x; exit 6", "p")        # (Unicon cannot open a silent command)
+    read(f)
+    write("without threads: ", system("exit 4"), " ", close(f))
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

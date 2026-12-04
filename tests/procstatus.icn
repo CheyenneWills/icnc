@@ -1,0 +1,14 @@
+# -icon
+# procstatus.icn -- the results of system() and of close() of a pipe, as
+# in Icon 9.5: system() gives the wait status itself; close() its exit
+# status byte (0 when the command was killed)
+procedure main()
+    local s, f
+    every s := "exit 0" | "exit 6" | "kill -9 $$" | "kill -15 $$" do
+        write(left(s, 12), "system: ", system(s))
+    every s := "echo x; exit 0" | "echo x; exit 6" | "echo x; kill -9 $$" do {
+        f := open(s, "p")
+        read(f)
+        write(left(s, 20), "close: ", close(f))
+    }
+end

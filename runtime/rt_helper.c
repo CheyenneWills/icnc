@@ -41,12 +41,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 volatile int rt_io_ready; /* finished jobs are waiting (read at safe points) */
 
 /* the waiting thread's read is finished (rt_thread.ticn) */
 void rt_io_finish(void *thread, int ok, const char *buf, word len, int err);
+void rt_io_finish_int(void *thread, int ok, word v, int err);
 extern volatile int rt_gc_pending;
 extern word k_errno;
 
@@ -358,9 +360,14 @@ typedef struct Job {
     int sock, untrans;
     size_t want; /* reads(): at most this many bytes */
     void *thread;
+    word pid;    /* IO_WAITPID: the process, the options */
+    int opts;
+    char *cmd;   /* IO_SYSTEM: the command (a copy) */
     char *buf;   /* the result: bytes, count, whether there was one */
     size_t len;
     int ok, err;
+    int isint;   /* ... or an integer (IO_SYSTEM, IO_PCLOSE) */
+    word ival;
 } Job;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -449,6 +456,30 @@ static void
 perform(Job *j)
 {
     errno = 0;
+    if (j->op == IO_WAITPID) {
+        int status = 0;
+        pid_t w;
+        char b[96];
+        do {
+            w = waitpid((pid_t)j->pid, &status, j->opts);
+        } while (w < 0 && errno == EINTR);
+        j->err = errno;
+        j->ok = w > 0;
+        if (w > 0) {
+            rt_wait_status(b, sizeof b, (int)w, status);
+            j->len = strlen(b);
+            j->buf = copy_out(b, j->len);
+        }
+        return;
+    }
+    if (j->op == IO_SYSTEM || j->op == IO_PCLOSE) {
+        int st = j->op == IO_SYSTEM ? system(j->cmd) : pclose(j->fp);
+        j->err = errno;
+        j->ok = 1;
+        j->isint = 1;
+        j->ival = st; /* the wait status: rt_proc_status on the main thread */
+        return;
+    }
     if (j->op == IO_LINE) {
         j->ok = rt_read_line(j->fp, j->untrans, heap_grow, &j->buf, &j->len);
     } else if (j->sock) {
@@ -571,6 +602,14 @@ poll_helper(void *arg)
             pf[n].revents = 0;
             pj[n] = j;
             n++;
+        }
+        if (n + 1 > cap) { /* (room for the wake pipe, with no streams yet) */
+            cap = cap * 2 + 16;
+            pf = realloc(pf, (size_t)cap * sizeof *pf);
+            pj = realloc(pj, (size_t)cap * sizeof *pj);
+            if (!pf || !pj) {
+                rt_fatal("out of memory (poll helper)");
+            }
         }
         pf[n].fd = wake[0];
         pf[n].events = POLLIN;
@@ -748,6 +787,38 @@ rt_io_submit(int op, File *f, word n, void *thread)
     return 1;
 }
 
+/* hand a process operation to the pool for thread: IO_WAITPID (pid,
+ * opts), IO_SYSTEM (cmd, copied here) or IO_PCLOSE (fp, which the caller
+ * no longer uses); 1 if handed off */
+int
+rt_io_submit_proc(int op, word pid, int opts, const char *cmd, FILE *fp, void *thread)
+{
+    Job *j;
+    if (!start() || !(j = calloc(1, sizeof(Job)))) {
+        return 0;
+    }
+    j->op = op;
+    j->pid = pid;
+    j->opts = opts;
+    j->fp = fp;
+    j->thread = thread;
+    if (cmd && !(j->cmd = strdup(cmd))) {
+        free(j);
+        return 0;
+    }
+    pthread_mutex_lock(&mu);
+    npending++;
+    if (todo_tail) {
+        todo_tail->next = j;
+    } else {
+        todo = j;
+    }
+    todo_tail = j;
+    pthread_cond_signal(&work);
+    pthread_mutex_unlock(&mu);
+    return 1;
+}
+
 /* the main thread: give every finished job's result to its thread */
 void
 rt_io_poll(void)
@@ -763,8 +834,13 @@ rt_io_poll(void)
         pthread_mutex_lock(&mu);
         npending--;
         pthread_mutex_unlock(&mu);
-        rt_io_finish(j->thread, j->ok, j->buf, (word)j->len, j->err);
+        if (j->isint) {
+            rt_io_finish_int(j->thread, j->ok, rt_proc_status(j->op, (int)j->ival), j->err);
+        } else {
+            rt_io_finish(j->thread, j->ok, j->buf, (word)j->len, j->err);
+        }
         free(j->buf);
+        free(j->cmd);
         free(j);
         j = next;
     }
@@ -865,6 +941,13 @@ int
 rt_io_submit(int op, File *f, word n, void *thread)
 {
     (void)op, (void)f, (void)n, (void)thread;
+    return 0;
+}
+
+int
+rt_io_submit_proc(int op, word pid, int opts, const char *cmd, FILE *fp, void *thread)
+{
+    (void)op, (void)pid, (void)opts, (void)cmd, (void)fp, (void)thread;
     return 0;
 }
 

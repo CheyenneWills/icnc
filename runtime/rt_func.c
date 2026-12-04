@@ -112,12 +112,22 @@ rt_isdir(const char *name)
     return stat(name, &sb) == 0 && S_ISDIR(sb.st_mode);
 }
 
-/* a command's exit status, or other if it did not exit (system(), close()
- * of a pipe) */
+/* the result of system() (op IO_SYSTEM) or of close() of a pipe
+ * (IO_PCLOSE) from the command's wait status st.  close(): the exit
+ * status's byte, 0 when the command was killed, in Icon and Unicon alike.
+ * [dialect] system(): Icon 9.5 gives the wait status itself (exit 6 is
+ * 1536), Unicon the exit status, or the status (the signal) when killed */
 word
-rt_exitstatus(int st, word other)
+rt_proc_status(int op, int st)
 {
-    return WIFEXITED(st) ? WEXITSTATUS(st) : other;
+    extern int icn_compat;
+    if (op == IO_PCLOSE) {
+        return (st >> 8) & 0xff;
+    }
+    if (icn_compat == DIALECT_ICON) {
+        return st;
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : st;
 }
 
 extern int rt_special_readline(File *f, Desc *out);

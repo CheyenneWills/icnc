@@ -431,6 +431,25 @@ FUNC(exec)
     SYSFAIL();
 }
 
+/* wait()'s result for process w with status (also made by the helper
+ * that waits, rt_helper.c) */
+void
+rt_wait_status(char *buf, size_t n, int w, int status)
+{
+    if (WIFSTOPPED(status)) {
+        snprintf(buf, n, "%d stopped:%s", w, rt_signame(WSTOPSIG(status)));
+    } else if (WIFSIGNALED(status)) {
+        snprintf(buf, n, "%d terminated:%s", w, rt_signame(WTERMSIG(status)));
+    } else if (WIFEXITED(status)) {
+        snprintf(buf, n, "%d exited:%d", w, WEXITSTATUS(status));
+    } else {
+        snprintf(buf, n, "???");
+    }
+    if (WIFSIGNALED(status) && WCOREDUMP(status)) {
+        strncat(buf, ":core", n - strlen(buf) - 1);
+    }
+}
+
 /* wait(pid, options): from wait() in rt_thread.ticn */
 int
 rt_posix_wait(Desc *res, int nargs, Desc *argv, Desc *site)
@@ -447,6 +466,15 @@ rt_posix_wait(Desc *res, int nargs, Desc *argv, Desc *site)
         }
     }
     k_errno = 0;
+    /* with threads, a wait that may block goes to a helper (doc/threads.md
+     * stage 4); the thread waits, the others run */
+    if (!(option & WNOHANG)) {
+        void *t = rt_io_waiter();
+        if (t && rt_io_submit_proc(IO_WAITPID, pid, option, NULL, NULL, t)) {
+            rt_io_park(res);
+            return S_Block;
+        }
+    }
     pid_t w = waitpid((pid_t)pid, &status, option);
     if (w < 0) {
         SYSFAIL();
@@ -456,18 +484,7 @@ rt_posix_wait(Desc *res, int nargs, Desc *argv, Desc *site)
         return S_Fail;
     }
     char buf[96];
-    if (WIFSTOPPED(status)) {
-        snprintf(buf, sizeof buf, "%d stopped:%s", (int)w, rt_signame(WSTOPSIG(status)));
-    } else if (WIFSIGNALED(status)) {
-        snprintf(buf, sizeof buf, "%d terminated:%s", (int)w, rt_signame(WTERMSIG(status)));
-    } else if (WIFEXITED(status)) {
-        snprintf(buf, sizeof buf, "%d exited:%d", (int)w, WEXITSTATUS(status));
-    } else {
-        snprintf(buf, sizeof buf, "???");
-    }
-    if (WIFSIGNALED(status) && WCOREDUMP(status)) {
-        strcat(buf, ":core");
-    }
+    rt_wait_status(buf, sizeof buf, (int)w, status);
     *res = rt_cstr(buf);
     return S_Ret;
 }

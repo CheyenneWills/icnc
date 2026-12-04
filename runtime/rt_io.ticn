@@ -22,6 +22,10 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_proc_status(int32, int32) : word   # system() and close() results (rt_func.c)
+external rt_io_waiter() : *CoExpr        # process operations on helpers (rt_thread.ticn)
+external rt_io_park(*Desc)
+external rt_io_submit_proc(int32, word, int32, *byte, *byte, *byte) : int32
 external rt_io_stream(*File) : int32         # pipes and sockets (rt_helper.c)
 external rt_stream_reads(*File, word, *Desc) : int32
 external rt_stream_close(*File)
@@ -69,7 +73,6 @@ external rt_thread_delay(word, *Desc) : int32
 external file_readline(*File, *Desc) : int32
 external rt_dir_next(*File, *Desc, word) : int32
 external rt_isdir(*byte) : int32
-external rt_exitstatus(int32, word) : word
 external get_int(*Desc) : word
 external mkint(*Desc, word)
 external mkptr(*Desc, uword, *byte)
@@ -316,7 +319,7 @@ function .open
 end
 
 function .close
-    local f:*File, r:word, st:word
+    local f:*File, r:word, st:word, t:*CoExpr
     f := getfile(arg(nargs, argv, 0))
     if iand(f.status, Fs_Window + 8r100000 + Fs_Messaging + Fs_ODBC) ~= 0 then {
         r := rt_special_close(f, res)
@@ -335,10 +338,18 @@ function .close
         rt_stream_close(f)                         # a pipe's or socket's buffer
         if iand(f.status, Fs_Pipe) ~= 0 then {
             fflush(stdout)
+            # with threads, the wait for the command is a helper's
+            t := rt_io_waiter()
+            if \t & rt_io_submit_proc(IO_PCLOSE, 0, 0, &null, f.fp, t) ~= 0 then {
+                f.fp := &null
+                f.status := 0
+                rt_io_park(res)
+                return S_Block
+            }
             st := pclose(f.fp)
             f.fp := &null
             f.status := 0
-            mkint(res, rt_exitstatus(st, st))
+            mkint(res, rt_proc_status(IO_PCLOSE, st))
             return S_Ret
         }
         fclose(f.fp)
@@ -379,11 +390,17 @@ function .setenv
 end
 
 function .system
-    local c:*byte, st:word
+    local c:*byte, st:word, t:*CoExpr
     c := rt_cname(arg(nargs, argv, 0))
     fflush(stdout)
+    # with threads, the command runs while the thread waits (a helper)
+    t := rt_io_waiter()
+    if \t & rt_io_submit_proc(IO_SYSTEM, 0, 0, c, &null, t) ~= 0 then {
+        rt_io_park(res)
+        return S_Block
+    }
     st := system(c)
-    mkint(res, rt_exitstatus(st, -1))
+    mkint(res, rt_proc_status(IO_SYSTEM, st))
     return S_Ret
 end
 

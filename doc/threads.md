@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stages 1 to 3 are implemented (`runtime/rt_helper.c`, the `W_Io`
+Status: stages 1 to 4 are implemented (`runtime/rt_helper.c`, the `W_Io`
 wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8, 10 and 11 say what they settled.
+`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 say what they settled.
 
 ## 1. Why
 
@@ -114,7 +114,7 @@ after stage 1 (section 9).
    system calls (`EINTR`) in the libraries the later stages use.  It
    keeps the signal's meaning (10 ms of the process's processor time) and
    sets the same flags; `THREADS=no` keeps the signal.
-4. **Processes**: waiting for a child (`wait`, `system()`, closing a pipe).
+4. **Processes** (done, section 13): waiting for a child (`wait`, `system()`, closing a pipe).
 5. **Network set-up**: connecting, accepting, host-name lookup.
 6. **Messaging and SQL**: the exchanges of messaging files and ODBC
    queries.
@@ -227,3 +227,27 @@ blocks (3.78 s either way), nor on one freeing 12,000 blocks of 3 MB
 (6.45 s either way).  Release is not where collections spend their time,
 so it was not kept.  A parallel marker would be the next step, but it
 needs atomic mark bits and so is outside the safe stages.
+
+## 13. Stage 4 as implemented
+
+`wait(pid)` (without the `n` option), `system()` and `close()` of a pipe
+hand the wait to the pool when the program has threads and no runtime
+code is suspended on the native stack (`rt_io_waiter`); the thread waits
+(`rt_io_park`) and the others run.  The helper calls `waitpid`, `system`
+or `pclose` itself: glibc's `system` is thread-safe and handles `SIGINT`
+and `SIGQUIT` as it does for any caller.  `wait`'s string is made by the
+same function either way (`rt_wait_status`), and the statuses of
+`system` and `close` are converted on the main thread by the same
+function the direct calls use (`rt_proc_status`).
+
+Checking the results against the references found that icnc's statuses
+were wrong before threads: `close()` of a pipe now gives the exit status's
+byte, 0 when the command was killed (as Icon and Unicon do; icnc gave the
+raw status), and `system()` gives the wait status itself under Icon
+semantics (exit 6 is 1536) and the exit status, or the signal, under
+Unicon's (icnc gave -1 for a killed command).  `tests/procstatus.icn`
+(Icon) and `tests/threadproc.icn` (Unicon, with threads) check them.
+
+The pool's first job can now start the helpers, so the poll helper may
+run with no stream to wait on: its `poll` array is now sized for the wake
+pipe alone (a crash found by `threadproc`).
