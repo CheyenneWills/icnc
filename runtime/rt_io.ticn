@@ -22,6 +22,8 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (rt_func.c)
+external rt_errtext_num(int32)
 external rt_cmd_found(*byte) : int32      # open() of a pipe, Unicon (rt_posix.c, rt_helper.c)
 external rt_stream_peek(*File) : int32
 external rt_io_submit(int32, *File, word, *CoExpr) : int32
@@ -192,6 +194,11 @@ end
 
 function .read
     local f:*File
+    # [dialect] Unicon's read() starts by clearing &errornumber and &errno
+    if icn_compat ~= DIALECT_ICON then {
+        rt_errnum := 0
+        k_errno := 0
+    }
     if nullarg(nargs, argv, 0) ~= 0 then f := k_input.v else f := getfile(argv[0])
     # with threads, a read that may block goes to a helper (rt_thread.ticn)
     if iand(f.status, Fs_Read) ~= 0 & iand(f.status, Fs_Dir + SPECIAL_IN) = 0 & \f.fp &
@@ -301,7 +308,7 @@ function .open
     } else if iand(st, Fs_Write) ~= 0 then m := "w"
     else m := "r"
     cname := rt_cname(name)
-    k_errno := 0                                # (Unicon's &errno: set by each open)
+    rt_set_syserr(0)                            # (Unicon: each open resets &errno, &errortext)
     if pipe ~= 0 then {
         if st = Fs_Read + Fs_Write then rt_error(209, mode)
         fflush(stdout)
@@ -324,7 +331,7 @@ function .open
         fp := fopen(cname, m)
     }
     if /fp then {
-        k_errno := rt_errno()                   # (Unicon's &errno)
+        rt_set_syserr(rt_errno())               # (Unicon's &errno, &errortext)
         return S_Fail
     }
     if pipe ~= 0 then st := ior(st, Fs_Pipe)
@@ -354,6 +361,7 @@ end
 # not a run-time error
 procedure .pipe_fails(n:int32) : int32
     rt_errnum := n
+    rt_errtext_num(n)
     rt_haserrval := 0
     return S_Fail
 end
@@ -445,7 +453,10 @@ function .system
 end
 
 function .remove
-    if remove(rt_cname(arg(nargs, argv, 0))) ~= 0 then return S_Fail
+    if remove(rt_cname(arg(nargs, argv, 0))) ~= 0 then {
+        rt_set_syserr(rt_errno())
+        return S_Fail
+    }
     res[0] := nulldesc
     return S_Ret
 end

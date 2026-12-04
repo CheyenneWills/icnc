@@ -136,7 +136,7 @@ FUNC(stat)
         }
     }
     if (r != 0) {
-        k_errno = errno;
+        rt_set_syserr(errno);
         return S_Fail;
     }
     rt_stat_record(&sb, res, ln);

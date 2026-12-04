@@ -112,6 +112,34 @@ rt_isdir(const char *name)
     return stat(name, &sb) == 0 && S_ISDIR(sb.st_mode);
 }
 
+/* Unicon's &errortext is a stored string (rt_keyword.ticn): a run-time
+ * error converted to failure stores its message, a failed system call the
+ * system's (with &errno), open() "Success" as it starts (set_syserrortext(0)
+ * in Unicon), errorclear() "".  Shown when &errornumber or &errno is set */
+const char *rt_errtext = "";
+static char syserr_text[256];
+
+/* a system call failed with error e (0: open() resets): &errno and the text */
+void
+rt_set_syserr(int e)
+{
+    k_errno = e;
+    if (e == 0) {
+        rt_errtext = "Success";
+    } else {
+        snprintf(syserr_text, sizeof syserr_text, "%s", strerror(e));
+        rt_errtext = syserr_text;
+    }
+}
+
+/* the text of run-time error n, or "" (errorclear) */
+void
+rt_errtext_num(int n)
+{
+    extern char *rt_errmsg(int);
+    rt_errtext = n ? rt_errmsg(n) : "";
+}
+
 /* errno, for typed Icon (errno is a macro) */
 int
 rt_errno(void)

@@ -119,7 +119,7 @@ rt_dbm_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
     }
     if (rc != 0) {
         if (rc > 0) {
-            k_errno = rc;
+            rt_set_syserr(rc);
         }
         mdb_env_close(env);
         return S_Fail;

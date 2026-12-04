@@ -455,6 +455,8 @@ void rt_io_park(Desc *res);
 void rt_wait_status(char *buf, size_t n, int w, int status);
 word rt_proc_status(int op, int st);
 int rt_errno(void);
+void rt_set_syserr(int e);
+void rt_errtext_num(int n);
 int rt_io_submit(int op, File *f, word n, void *thread);
 void rt_io_poll(void);
 int rt_io_pending(void);

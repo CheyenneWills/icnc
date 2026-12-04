@@ -48,6 +48,7 @@ external rt_alloc_str : uword
 external rt_alloc_blk : uword
 external icn_compat : int32
 external rt_errmsg(int32) : *byte
+external rt_errtext : *byte                     # Unicon's &errortext (rt_func.c)
 external rt_event_keyword(*byte, *Desc) : int32
 external rt_window_keyword(int32, *Desc) : int32
 external rt_strdup(*byte, word) : Desc
@@ -272,6 +273,15 @@ procedure .rt_keyword(id:int32, res:*Desc) : int32
         return S_Ret
     }
     if id = KEY_ERRORTEXT then {
+        # [dialect] Unicon's is a stored string (rt_func.c), &null when
+        # neither &errornumber nor &errno is set
+        if icn_compat ~= DIALECT_ICON then {
+            if rt_errnum = 0 & k_errno = 0 then {
+                res[0] := nulldesc
+                return S_Ret
+            }
+            return cstr(res, rt_errtext)
+        }
         if rt_errnum = 0 then return S_Fail
         return cstr(res, rt_errmsg(rt_errnum))
     }

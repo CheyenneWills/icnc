@@ -11,6 +11,7 @@ $define D_Coexpr 16rB000000000000012
 $define StringLimit 16
 $define ListLimit 6
 
+external rt_errtext_num(int32)                 # Unicon's &errortext (rt_func.c)
 external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
 external stdout : *byte
 external stderr : *byte
@@ -243,6 +244,7 @@ procedure .rt_error(n:int32, offending:*Desc)
         # convert the error to failure of the current operation
         k_error -:= 1
         rt_errnum := n
+        rt_errtext_num(n)
         rt_haserrval := 0
         if \offending then {
             rt_haserrval := 1

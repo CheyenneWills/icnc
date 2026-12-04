@@ -104,7 +104,7 @@ rt_special_write(File *f, const char *s, word n)
                 if (errno == EINTR) {
                     continue;
                 }
-                k_errno = errno;
+                rt_set_syserr(errno);
                 Desc d = mkptr(D_File, f);
                 rt_error(214, &d);
             }

@@ -46,6 +46,8 @@ record .Cv(mtx:word, head:*CoExpr, tail:*CoExpr)
 record .Timespec(sec:word, nsec:word)
 signature .Marker()
 
+external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (rt_func.c)
+external rt_errtext_num(int32)
 external rt_errnum : int32                     # &errornumber (rt_main.ticn)
 external rt_haserrval : int32
 external k_current : *CoExpr
@@ -282,6 +284,7 @@ procedure .rt_io_finish_open(t:*CoExpr, f:*File, ok:int32, st:int32)
     f.fp := &null
     f.status := 0
     if st = 0 then rt_errnum := 1053 else rt_errnum := 1050
+    rt_errtext_num(rt_errnum)
     rt_haserrval := 0
     wake(t, S_Fail, &null)
 end
@@ -294,7 +297,7 @@ procedure .rt_io_finish_int(t:*CoExpr, ok:int32, v:word, err:int32)
         d.v := v
         wake(t, S_Ret, d)
     } else {
-        if err ~= 0 then k_errno := err
+        if err ~= 0 then rt_set_syserr(err)
         wake(t, S_Fail, &null)
     }
 end
@@ -307,7 +310,7 @@ procedure .rt_io_finish(t:*CoExpr, ok:int32, buf:*byte, len:word, err:int32)
         d := rt_strdup(buf, len)
         wake(t, S_Ret, d)
     } else {
-        if err ~= 0 then k_errno := err
+        if err ~= 0 then rt_set_syserr(err)
         wake(t, S_Fail, &null)
     }
 end

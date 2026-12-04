@@ -165,7 +165,7 @@ tcp_connect(const char *host, int port)
     snprintf(ps, sizeof ps, "%d", port);
     int rc = getaddrinfo(host, ps, &hints, &ai);
     if (rc != 0) {
-        k_errno = rc == EAI_SYSTEM ? errno : ENOENT;
+        rt_set_syserr(rc == EAI_SYSTEM ? errno : ENOENT);
         return -1;
     }
     int fd = -1;
@@ -177,7 +177,7 @@ tcp_connect(const char *host, int port)
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
             break;
         }
-        k_errno = errno;
+        rt_set_syserr(errno);
         close(fd);
         fd = -1;
     }
@@ -194,7 +194,7 @@ sendall(Msg *m, const char *s, size_t n)
             if (!m->ssl && w < 0 && errno == EINTR) {
                 continue;
             }
-            k_errno = errno;
+            rt_set_syserr(errno);
             return 0;
         }
         s += w;

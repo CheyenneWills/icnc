@@ -219,6 +219,13 @@ two known behaviors, or a table.
   assignable keywords are kinds of `Tvkywd` handled in `deref` and
   `assign` in `runtime/rt_value.ticn` (and named in `kwname`,
   `runtime/rt_main.ticn`).
+* The error keywords differ by dialect.  Icon's `&errortext` is the
+  message of `&errornumber`.  Unicon's is a stored string (`rt_errtext`,
+  `runtime/rt_func.c`): a failed system call sets it with `&errno`
+  through `rt_set_syserr` (as Unicon's `set_syserrortext`), so a new
+  built-in that fails on a system error should call that; `open()`
+  resets both, `read()` clears `&errornumber` and `&errno`
+  (`tests/errortext.icn`, `tests/errortexticon.icn`).
 
 ### 4.5 Features and predefined symbols
 

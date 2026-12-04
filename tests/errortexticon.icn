@@ -1,0 +1,17 @@
+# -icon
+# errortexticon.icn -- Icon's &errortext (unlike Unicon's, errortext.icn)
+# is the message of &errornumber, and fails while there is none
+procedure show(s)
+    write(left(s, 24), image(&errornumber) | "fails", " ", image(&errortext) | "fails")
+end
+procedure main()
+    local f
+    show("start")
+    open("/no/such/file");                  show("failed open")
+    &error := -1
+    [] + 1;                                 show("error 102")
+    close(open("/dev/null"));               show("then good open")
+    f := open("/dev/null"); read(f);        show("read")
+    close(f)
+    remove("/no/such");                     show("failed remove")
+end

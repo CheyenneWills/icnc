@@ -1,0 +1,35 @@
+# errortext.icn -- Unicon's &errortext is a stored string, shown when
+# &errornumber or &errno is set (&null otherwise): a run-time error
+# converted to failure stores its message, a failed system call the
+# system's (with &errno, leaving &errornumber), open() "Success" as it
+# starts; read() starts by clearing &errornumber and &errno
+procedure show(s)
+    write(left(s, 30), image(&errornumber) | "fails", " ", image(&errortext) | "fails", " &errno ", &errno)
+end
+procedure main()
+    local f
+    show("start")
+    close(open("/dev/null"));               show("good open")
+    open("/no/such/file");                  show("failed open")
+    close(open("/dev/null"));               show("then good open")
+    &error := -1
+    [] + 1;                                 show("error 102")
+    close(open("/dev/null"));               show("then good open")
+    f := open("/dev/null"); read(f);        show("read")
+    close(f)
+    [] + 1;                                 show("error 102")
+    remove("/no/such");                     show("failed remove")
+    write("x");                             show("write")
+    rename("/no/such", "/no/other");        show("failed rename")
+    f := open("echo x", "p")
+    seek(f, 1);                             show("seek on a pipe")
+    where(f);                               show("where on a pipe")
+    reads(f, 1);                            show("reads")
+    close(f)
+    chdir("/no/such/dir");                  show("failed chdir")
+    getenv("NO_SUCH_VAR_XYZ");              show("getenv missing")
+    open("no_such_cmd_xyz", "p");           show("pipe 1050")
+    close(open("echo x", "p"));             show("then pipe open")
+    errorclear();                           show("errorclear")
+    &errno; open("/no/such/file"); errorclear(); show("errorclear with &errno")
+end

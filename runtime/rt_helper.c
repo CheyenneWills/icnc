@@ -253,7 +253,7 @@ rt_stream_readline(File *f, Desc *out)
     }
     if (r < 0) {
         if (q->err) {
-            k_errno = q->err;
+            rt_set_syserr(q->err);
         }
         return 0;
     }
@@ -275,7 +275,7 @@ rt_stream_reads(File *f, word want, Desc *out)
     }
     if (r < 0) {
         if (q->err) {
-            k_errno = q->err;
+            rt_set_syserr(q->err);
         }
         return 0;
     }

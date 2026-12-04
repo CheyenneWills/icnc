@@ -6,6 +6,9 @@
 
 $include "rt_types.ticn"
 
+external rt_errtext_num(int32)                 # Unicon's &errortext (rt_func.c)
+external rt_set_syserr(int32)
+external rt_errno() : int32
 external rt_setprog(*Prog)
 
 $define T_Tvkywd_ 22
@@ -541,13 +544,17 @@ end
 
 function .errorclear
     rt_errnum := 0
+    rt_errtext_num(0)
     rt_haserrval := 0
     res[0] := nulldesc
     return S_Ret
 end
 
 function .rename
-    if rename(rt_cname(arg(nargs, argv, 0)), rt_cname(arg(nargs, argv, 1))) ~= 0 then return S_Fail
+    if rename(rt_cname(arg(nargs, argv, 0)), rt_cname(arg(nargs, argv, 1))) ~= 0 then {
+        rt_set_syserr(rt_errno())
+        return S_Fail
+    }
     res[0] := nulldesc
     return S_Ret
 end
@@ -564,7 +571,10 @@ function .seek
     if /f.fp | iand(f.status, Fs_Dir) ~= 0 then return S_Fail
     if pos > 0 then r := fseek(f.fp, pos - 1, SEEK_SET)
     else r := fseek(f.fp, pos, SEEK_END)
-    if r ~= 0 then return S_Fail
+    if r ~= 0 then {
+        rt_set_syserr(rt_errno())
+        return S_Fail
+    }
     res[0] := argv[0]
     return S_Ret
 end
@@ -574,7 +584,10 @@ function .where
     f := getfile(arg(nargs, argv, 0))
     if /f.fp | iand(f.status, Fs_Dir) ~= 0 then return S_Fail
     p := ftell(f.fp)
-    if p < 0 then return S_Fail
+    if p < 0 then {
+        rt_set_syserr(rt_errno())
+        return S_Fail
+    }
     mkint(res, p + 1)
     return S_Ret
 end

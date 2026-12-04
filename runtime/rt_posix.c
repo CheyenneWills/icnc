@@ -44,7 +44,7 @@
 
 word k_errno;
 
-#define SYSFAIL() do { k_errno = errno; return S_Fail; } while (0)
+#define SYSFAIL() do { rt_set_syserr(errno); return S_Fail; } while (0)
 #define RETNULL() do { *res = nulldesc; return S_Ret; } while (0)
 
 Desc
@@ -252,7 +252,7 @@ FUNC(kill)
     word pid = get_int(ARG(0));
     int sig = getsig(ARG(1));
     if (sig == 0) {
-        k_errno = EINVAL;
+        rt_set_syserr(EINVAL);
         return S_Fail;
     }
     k_errno = 0;
@@ -270,7 +270,7 @@ FUNC(trap)
     UNUSED;
     int sig = getsig(ARG(0));
     if (sig == 0) {
-        k_errno = EINVAL;
+        rt_set_syserr(EINVAL);
         return S_Fail;
     }
     Desc *h = ARG(1);
@@ -535,7 +535,7 @@ rt_posix_wait(Desc *res, int nargs, Desc *argv, Desc *site)
         SYSFAIL();
     }
     if (w == 0) {
-        k_errno = EAGAIN;
+        rt_set_syserr(EAGAIN);
         return S_Fail;
     }
     char buf[96];
@@ -983,7 +983,7 @@ FUNC(chown)
     if (Qual(*ud)) {
         struct passwd *pw = getpwnam(rt_cname(ud));
         if (!pw) {
-            k_errno = EINVAL;
+            rt_set_syserr(EINVAL);
             return S_Fail;
         }
         u = pw->pw_uid;
@@ -995,7 +995,7 @@ FUNC(chown)
     if (Qual(*gd)) {
         struct group *gr = getgrnam(rt_cname(gd));
         if (!gr) {
-            k_errno = EINVAL;
+            rt_set_syserr(EINVAL);
             return S_Fail;
         }
         g = gr->gr_gid;
@@ -1484,7 +1484,7 @@ FUNC(ready)
     ssize_t got = read(fd, b, (size_t)n);
     if (got <= 0) {
         if (got < 0) {
-            k_errno = errno;
+            rt_set_syserr(errno);
         }
         return S_Fail;
     }
@@ -1623,7 +1623,7 @@ FUNC(select)
             if (errno == EINTR) {
                 continue;
             }
-            k_errno = errno;
+            rt_set_syserr(errno);
             rt_poproots(2);
             return S_Fail;
         }
@@ -1862,7 +1862,7 @@ rt_sock_open(Desc name, const char *mode, word timeout, Desc *res)
         if (lfd < 0) {
             lfd = sock_bind(spec, udp, fam);
             if (lfd < 0) {
-                k_errno = errno;
+                rt_set_syserr(errno);
                 free(key);
                 return S_Fail;
             }
@@ -1892,14 +1892,14 @@ rt_sock_open(Desc name, const char *mode, word timeout, Desc *res)
         } while (fd < 0 && errno == EINTR);
         free(key);
         if (fd < 0) {
-            k_errno = errno;
+            rt_set_syserr(errno);
             return S_Fail;
         }
     } else {
         free(key);
         fd = sock_connect(spec, udp, fam, timeout);
         if (fd < 0) {
-            k_errno = errno;
+            rt_set_syserr(errno);
             return S_Fail;
         }
     }
@@ -1931,7 +1931,7 @@ rt_udp_send(Desc *res, int nargs, Desc *argv)
     if (getaddrinfo(host ? host : "localhost", port, &hints, &ai) != 0) {
         hints.ai_family = AF_UNSPEC;
         if (getaddrinfo(host ? host : "localhost", port, &hints, &ai) != 0) {
-            k_errno = EHOSTUNREACH;
+            rt_set_syserr(EHOSTUNREACH);
             return S_Fail;
         }
     }
@@ -1943,7 +1943,7 @@ rt_udp_send(Desc *res, int nargs, Desc *argv)
     }
     freeaddrinfo(ai);
     if (r < 0) {
-        k_errno = e;
+        rt_set_syserr(e);
         return S_Fail;
     }
     *res = nulldesc;
@@ -1969,7 +1969,7 @@ rt_udp_receive(Desc *res, File *f, word timeout)
     socklen_t sl = sizeof sa;
     ssize_t n = recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&sa, &sl);
     if (n < 0) {
-        k_errno = errno;
+        rt_set_syserr(errno);
         return S_Fail;
     }
     char host[NI_MAXHOST], serv[NI_MAXSERV], addr[NI_MAXHOST + NI_MAXSERV + 2];
@@ -2032,7 +2032,7 @@ FUNC(gethost)
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_CANONNAME;
     if (getaddrinfo(name, NULL, &hints, &ai) != 0) {
-        k_errno = EHOSTUNREACH;
+        rt_set_syserr(EHOSTUNREACH);
         return S_Fail;
     }
     size_t cap = 64, len = 0;
