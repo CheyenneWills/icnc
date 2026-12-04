@@ -49,6 +49,7 @@ signature .Marker()
 external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (rt_func.c)
 external rt_errtext_num(int32)
 external rt_errnum : int32                     # &errornumber (rt_main.ticn)
+external dl_pipe_check : word                  # the configured Unicon's (runtime/probe)
 external rt_haserrval : int32
 external k_current : *CoExpr
 external k_main : *CoExpr
@@ -283,7 +284,7 @@ procedure .rt_io_finish_open(t:*CoExpr, f:*File, ok:int32, st:int32)
     }
     f.fp := &null
     f.status := 0
-    if st = 0 then rt_errnum := 1053 else rt_errnum := 1050
+    if st = 0 & dl_pipe_check = 2 then rt_errnum := 1053 else rt_errnum := 1050
     rt_errtext_num(rt_errnum)
     rt_haserrval := 0
     wake(t, S_Fail, &null)

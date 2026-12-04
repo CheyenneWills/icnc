@@ -8,6 +8,8 @@ $include "rt_types.ticn"
 external rt_window_kw_get(int32, *Desc)
 external dl_sort_numeric : word        # the configured Unicon's (rt_builtin.ticn)
 external dl_real_digits : word
+external dl_suffix_reals : word        # (runtime/probe)
+external dl_suffix_large : word
 external rt_window_kw_set(int32, *Desc) : int32
 
 $define T_Null      0
@@ -208,7 +210,7 @@ end
 # a number from the NUL-terminated string p (no surrounding spaces)
 procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
     local neg:int32, r:*byte, base:word, q:*byte, v:uword, big:int32, dv:word, c:word
-    local digits:word, d:double, isnum:int32, p0:*byte, sfx:word, n:word, t:*byte
+    local digits:word, d:double, isnum:int32, p0:*byte, sfx:word, n:word, t:*byte, frac:int32
     p0 := p
     neg := 0
     if p[0] = (ord("+") | ord("-")) then {
@@ -217,18 +219,41 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
     }
     if p[0] = 0 then return 0
     # [dialect] -unicon: a decimal integer may end in a magnitude suffix
-    # (1k = 1024, 1m = 1024^2, ... 1p = 1024^5); Icon 9.5 has none
+    # (1k = 1024, 1m = 1024^2, ... 1p = 1024^5); Icon 9.5 has none.  As the
+    # configured Unicon does (runtime/probe): Unicon 13.2 also takes a
+    # decimal fraction ("1.5k" is 1536.0, a real), and fails for an integer
+    # too large for a C integer, which 13.3 makes a large integer
     if icn_compat = DIALECT_UNICON then {
         q := p
-        while isdigit(q[0]) ~= 0 do q +:= 1
-        if q > p & q[1] = 0 then {
+        digits := 0
+        frac := 0
+        while isdigit(q[0]) ~= 0 do { q +:= 1; digits +:= 1 }
+        if dl_suffix_reals ~= 0 & q[0] = ord(".") then {
+            frac := 1
+            q +:= 1
+            while isdigit(q[0]) ~= 0 do { q +:= 1; digits +:= 1 }
+        }
+        if digits > 0 & q[0] ~= 0 & q[1] = 0 then {
             sfx := magnitude(q[0])
             if sfx > 0 then {
-                n := q - p0                    # the signed digits alone
+                n := q - p0                    # the signed number alone
                 t := stack_alloc(n + 1)
                 memcpy(t, p0, n)
                 t[n] := 0
+                if frac ~= 0 then {
+                    d := strtod(t, &null)
+                    every 1 to sfx do d := d * 1024.0
+                    mkreal(out, d)
+                    return 1
+                }
                 if parse_num_cstr(t, out) = 0 then return 0
+                if dl_suffix_large = 0 then {
+                    # (13.2) the result must be a C integer
+                    if out.dw ~= D_Integer then return 0
+                    dv := INT64_MAX
+                    every 1 to sfx do dv := dv / 1024
+                    if out.v > dv | out.v < -dv then return 0
+                }
                 out[0] := big_shift(out, 10 * sfx)
                 return 1
             }

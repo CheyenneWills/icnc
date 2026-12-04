@@ -6,6 +6,18 @@ end
 data dl_real_digits:word
    16
 end
+data dl_pattern_base:word
+   1
+end
+data dl_pipe_check:word
+   2
+end
+data dl_suffix_reals:word
+   0
+end
+data dl_suffix_large:word
+   1
+end
 const unicon_arities:[]Arity
    &null, 0, 0
 end

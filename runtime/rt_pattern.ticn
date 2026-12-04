@@ -116,6 +116,7 @@ external arg(int32, *Desc, word) : *Desc
 external nullarg(int32, *Desc, word) : int32
 
 global pattern_serial:word
+external dl_pattern_base : word     # the configured Unicon's (runtime/probe)
 global match_chain:Desc             # the active matches' states (a GC root)
 global marker_set:word
 
@@ -149,7 +150,9 @@ procedure .newpat(res:*Desc, node:*PNode, nelem:word)
     local p:*Pat
     p := rt_alloc_block(sizeof(Pat))
     p.title := T_Pattern
-    p.id := pattern_serial              # serials start at 0, as Unicon's
+    # [dialect] serials start at 1 (Unicon since its 476c7f66) or 0
+    # (earlier): the configured Unicon's (dl_pattern_base, the probe)
+    p.id := pattern_serial + dl_pattern_base
     pattern_serial +:= 1
     p.nelem := nelem
     p.node := node

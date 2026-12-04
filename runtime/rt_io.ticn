@@ -27,6 +27,7 @@ external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (
 external rt_errtext_num(int32)
 external rt_cmd_found(*byte) : int32      # open() of a pipe, Unicon (rt_posix.c, rt_helper.c)
 external rt_stream_peek(*File) : int32
+external dl_pipe_check : word                  # the configured Unicon's (runtime/probe)
 external rt_io_submit(int32, *File, word, *CoExpr) : int32
 external rt_errnum : int32
 external rt_haserrval : int32
@@ -321,7 +322,7 @@ function .open
         # (1050, rt_cmd_found); and a read pipe waits for the command's
         # first byte: with none, it fails when the command has finished,
         # 1053 if it exited with 0, else 1050 (below)
-        if icn_compat ~= DIALECT_ICON & rt_cmd_found(cname) = 0 then return pipe_fails(1050)
+        if icn_compat ~= DIALECT_ICON & dl_pipe_check ~= 0 & rt_cmd_found(cname) = 0 then return pipe_fails(1050)
         if iand(st, Fs_Write) ~= 0 then fp := popen(cname, "w") else fp := popen(cname, "r")
     } else {
         # a directory opened for reading yields its entries (Icon's fsys.r)
@@ -341,7 +342,7 @@ function .open
     if pipe ~= 0 then st := ior(st, Fs_Pipe)
     if untrans ~= 0 then st := ior(st, Fs_Untrans)
     f := newfile(fp, name, st, fileno(fp))
-    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & iand(st, Fs_Write) = 0 then {
+    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & dl_pipe_check ~= 0 & iand(st, Fs_Write) = 0 then {
         # with threads, the wait for the first byte is the poll helper's
         t := rt_io_waiter()
         if \t & rt_io_stream(f) ~= 0 & rt_io_submit(IO_PEEK, f, 0, t) ~= 0 then {
@@ -350,12 +351,13 @@ function .open
             return S_Block
         }
     }
-    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & iand(st, Fs_Write) = 0 & rt_stream_peek(f) = 0 then {
+    if pipe ~= 0 & icn_compat ~= DIALECT_ICON & dl_pipe_check ~= 0 & iand(st, Fs_Write) = 0 &
+       rt_stream_peek(f) = 0 then {
         rt_stream_close(f)
         r := pclose(fp)
         f.fp := &null
         f.status := 0
-        if r = 0 then return pipe_fails(1053) else return pipe_fails(1050)
+        if r = 0 & dl_pipe_check = 2 then return pipe_fails(1053) else return pipe_fails(1050)
     }
     mkptr(res, D_File, f)
     return S_Ret

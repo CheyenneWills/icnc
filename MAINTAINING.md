@@ -201,6 +201,10 @@ dialect.default` is used.  The settings now are:
 | `dl_sort_numeric` | `anycmp`, `rt_value.ticn` | `sort` orders integers and reals together by value (Unicon 13.3) or every integer before every real |
 | `dl_real_digits` | `rtos`, `rt_value.ticn` | significant digits of a real's image |
 | `unicon_arities` | `rt_init_arity`, `rt_builtin.ticn` | parameter counts of the built-ins |
+| `dl_pattern_base` | `newpat`, `rt_pattern.ticn` | the first pattern's serial number: 1 (Unicon 13.3) or 0 (13.2) |
+| `dl_pipe_check` | `open`, `rt_io.ticn`; `rt_io_finish_open`, `rt_thread.ticn` | what `open()` of a pipe checks: 0 nothing; 1 the command's name and first byte, an empty pipe failing with 1050 (13.2); 2 the same, but 1053 when the command exited with 0 (13.3) |
+| `dl_suffix_reals` | `parse_num_cstr`, `rt_value.ticn` | a magnitude suffix may follow a decimal fraction, giving a real (`"1.5k"` is 1536.0: 13.2) |
+| `dl_suffix_large` | `parse_num_cstr`, `rt_value.ticn` | an integer with a suffix too large for a C integer is a large integer (13.3) or fails (13.2) |
 
 To turn a newly found difference into a setting: add a measurement to
 `probe.icn` that prints a `data` declaration, add its default to
@@ -208,6 +212,13 @@ To turn a newly found difference into a setting: add a measurement to
 `external` where it is used, and test it in the `[dialect]` branch.  Prefer
 this to hard-coding whenever a difference is a number, a choice between
 two known behaviors, or a table.
+
+To find such differences, build a copy of icnc against an older Unicon
+(`make UNICON_HOME=...` in a copy of the tree) and run the focused tests
+against it: Unicon 13.2 needed the four settings after `unicon_arities`.
+The ucode cannot tell the versions apart (its header is the same), so a
+setting must be measured by running the configured Unicon, as the probe
+does.
 
 ### 4.4 Keywords
 
