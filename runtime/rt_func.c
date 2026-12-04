@@ -138,6 +138,9 @@ file_readline(File *f, Desc *out)
     if (f->status & SPECIAL_IN) {
         return rt_special_readline(f, out);
     }
+    if (rt_io_stream(f)) { /* a pipe or socket: icnc's buffer (rt_helper.c) */
+        return rt_stream_readline(f, out);
+    }
     char *buf;
     size_t n;
     if (!rt_read_line(f->fp, f->status & Fs_Untrans, str_grow, &buf, &n)) {

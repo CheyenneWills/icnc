@@ -1,29 +1,45 @@
 /*
- * rt_helper.c -- helper threads (doc/threads.md): blocking system calls
- * taken off Unicon's green threads.
+ * rt_helper.c -- input from pipes, sockets and terminals, and the helper
+ * threads that take blocking reads off Unicon's green threads
+ * (doc/threads.md).
  *
- * A green thread that would block reading a pipe, socket or terminal
- * hands the read to a helper (rt_io_submit) and parks (W_Io,
- * rt_thread.ticn); the other green threads run.  A helper performs the
- * read into a malloc'd buffer and queues the finished job; the main thread
- * drains the queue at a safe point or in the scheduler (rt_io_poll),
- * turns each result into an Icon value and wakes the thread that asked
+ * Pipes and sockets (streams) are read through a buffer of icnc's own per
+ * file, filled with read(2) on the descriptor, by every read of the file
+ * (read, reads, ready, and select's test for buffered input), with or
+ * without threads; the C library's FILE is used for them only to write.
+ * Terminals and devices, and other files, are read through their FILE as
+ * before.
+ *
+ * With threads (ICNC_THREADS), a green thread that would wait reading a
+ * stream hands the read to the poll helper, which waits with poll(2) on
+ * every stream being read and completes each read from its buffer when
+ * data arrives; a read of a terminal or device goes to a small pool of
+ * helpers, which read through the FILE.  Either way the green thread
+ * parks (W_Io, rt_thread.ticn) and the others run; a finished read is
+ * queued, and the main thread, at a safe point or in the scheduler
+ * (rt_io_poll), turns it into an Icon value and wakes the thread
  * (rt_io_finish).
  *
- * Helpers never touch Icon memory: a job holds a FILE *, a descriptor
- * number, sizes and its own buffer, and the waiting thread only as an
- * opaque token the main thread hands back.  So the collector and string
- * compaction need no coordination with them.  Jobs on the same FILE run
- * in order, one at a time.  Helpers block every signal, so signals still
- * go to the main thread.
+ * Helpers never touch Icon memory: a job holds the FILE, the descriptor,
+ * the file's buffer (a C allocation), sizes and its own result buffer,
+ * and the waiting thread only as an opaque token the main thread hands
+ * back.  While a job on a file is waiting or running, that file and its
+ * buffer belong to the helpers: jobs on one file run in order, one at a
+ * time, and the main thread waits (rt_io_quiesce) before reading the file
+ * itself or closing it.  No FILE lock is held while waiting for data, so a
+ * write to the same pipe or socket is never held up by a pending read.
+ * Helpers block every signal, so signals still go to the main thread.
  *
- * Without ICNC_THREADS (THREADS=no, runtime/Makefile) nothing is handed
- * off: rt_io_submit returns 0 and every read is made directly, as before.
+ * Without ICNC_THREADS (THREADS=no) nothing is handed off: rt_io_submit
+ * returns 0 and every read is made directly.
  */
 #include "rt.h"
 #include "threads.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -32,29 +48,302 @@ volatile int rt_io_ready; /* finished jobs are waiting (read at safe points) */
 /* the waiting thread's read is finished (rt_thread.ticn) */
 void rt_io_finish(void *thread, int ok, const char *buf, word len, int err);
 extern volatile int rt_gc_pending;
+extern word k_errno;
 
-/* may a read of f block for long (a pipe, socket, terminal or device)?
- * Decided once per file */
+/* ---------------------------------------------------------------------
+ * Which files are streams, and which reads may block.
+ */
+
+/* decide, once per file: a pipe or socket (not UDP) is a stream, read
+ * through a buffer of icnc's own; a stream, terminal or device may block
+ * for long; ICNC_IO_HANDOFF=all makes every file count as one that may */
+static void
+classify(File *f)
+{
+    static int all = -1;
+    struct stat st;
+    int fd;
+    if (f->status & Fs_IoChecked) {
+        return;
+    }
+    f->status |= Fs_IoChecked;
+    if (all < 0) {
+        const char *e = getenv("ICNC_IO_HANDOFF");
+        all = e && strcmp(e, "all") == 0;
+    }
+    fd = (f->status & Fs_Socket) ? f->fd : (f->fp ? fileno(f->fp) : -1);
+    if (fd < 0 || fstat(fd, &st) != 0) {
+        return;
+    }
+    if ((S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) && !(f->status & Fs_Udp)) {
+        f->status |= Fs_IoStream | Fs_IoBlocks;
+    } else if (S_ISCHR(st.st_mode) || S_ISSOCK(st.st_mode) || all) {
+        f->status |= Fs_IoBlocks;
+    }
+}
+
 int
 rt_io_mayblock(File *f)
 {
-    if (!(f->status & Fs_IoChecked)) {
-        struct stat st;
-        int fd = (f->status & Fs_Socket) ? f->fd : (f->fp ? fileno(f->fp) : -1);
-        f->status |= Fs_IoChecked;
-        if (fd >= 0 && fstat(fd, &st) == 0 &&
-            (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode) || S_ISCHR(st.st_mode))) {
-            f->status |= Fs_IoBlocks;
-        }
-    }
+    classify(f);
     return (f->status & Fs_IoBlocks) != 0;
 }
 
+int
+rt_io_stream(File *f)
+{
+    classify(f);
+    return (f->status & Fs_IoStream) != 0;
+}
+
+static int
+stream_fd(File *f)
+{
+    return (f->status & Fs_Socket) ? f->fd : fileno(f->fp);
+}
+
+/* ---------------------------------------------------------------------
+ * A stream's buffer.  Only one thread uses a file's buffer at a time: the
+ * main thread, or the helper performing a job on the file.
+ */
+
+typedef struct IoBuf {
+    File *owner;            /* the file it holds input for (descriptors are reused) */
+    char *b;
+    size_t start, end, cap; /* the unread bytes are b[start .. end-1] */
+    int eof, err;           /* end of file seen; the read error */
+} IoBuf;
+
+static IoBuf **bufs;        /* by descriptor */
+static int nbufs;
+
+static IoBuf *
+iobuf(File *f, int fd)
+{
+    if (fd >= nbufs) {
+        int n = fd + 16;
+        IoBuf **nb = realloc(bufs, (size_t)n * sizeof(IoBuf *));
+        if (!nb) {
+            rt_fatal("out of memory (input buffers)");
+        }
+        memset(nb + nbufs, 0, (size_t)(n - nbufs) * sizeof(IoBuf *));
+        bufs = nb;
+        nbufs = n;
+    }
+    if (!bufs[fd]) {
+        IoBuf *q = calloc(1, sizeof(IoBuf));
+        if (!q || !(q->b = malloc(4096))) {
+            rt_fatal("out of memory (input buffers)");
+        }
+        q->cap = 4096;
+        bufs[fd] = q;
+    }
+    if (bufs[fd]->owner != f) { /* another file had this descriptor */
+        IoBuf *q = bufs[fd];
+        q->owner = f;
+        q->start = q->end = 0;
+        q->eof = q->err = 0;
+    }
+    return bufs[fd];
+}
+
+/* one read(2) into q: the bytes read, 0 at end of file, < 0 on an error */
+static ssize_t
+fill(IoBuf *q, int fd)
+{
+    ssize_t r;
+    if (q->start > 0 && (q->end == q->start || q->start > q->cap / 2)) {
+        memmove(q->b, q->b + q->start, q->end - q->start);
+        q->end -= q->start;
+        q->start = 0;
+    }
+    if (q->cap - q->end < 1024) {
+        char *nb = realloc(q->b, q->cap * 2);
+        if (!nb) {
+            rt_fatal("out of memory (input buffers)");
+        }
+        q->b = nb;
+        q->cap *= 2;
+    }
+    do {
+        r = read(fd, q->b + q->end, q->cap - q->end);
+    } while (r < 0 && errno == EINTR);
+    if (r > 0) {
+        q->end += (size_t)r;
+    } else if (r == 0) {
+        q->eof = 1;
+    } else {
+        q->err = errno;
+        q->eof = 1;
+    }
+    return r;
+}
+
+/* a line from q, without its end: 1 (the line is p[0 .. n-1], consumed),
+ * 0 (more data is needed), -1 (end of file, nothing left).  In translated
+ * mode \r\n and a lone \r also end a line, as rt_read_line's do */
+static int
+take_line(IoBuf *q, int untrans, char **p, size_t *n)
+{
+    char *s = q->b + q->start, *e = q->b + q->end, *c;
+    for (c = s; c < e; c++) {
+        if (*c == '\n') {
+            *p = s;
+            *n = (size_t)(c - s);
+            q->start += *n + 1;
+            return 1;
+        }
+        if (*c == '\r' && !untrans) {
+            if (c + 1 == e && !q->eof) {
+                return 0; /* is \n next? */
+            }
+            *p = s;
+            *n = (size_t)(c - s);
+            q->start += *n + 1 + (c + 1 < e && c[1] == '\n');
+            return 1;
+        }
+    }
+    if (!q->eof) {
+        return 0;
+    }
+    if (e == s) {
+        return -1;
+    }
+    *p = s; /* the last line, without an end */
+    *n = (size_t)(e - s);
+    q->start = q->end;
+    return 1;
+}
+
+/* reads(f, want) from q, likewise: a pipe gives want bytes (fewer only at
+ * end of file), a socket what has arrived, up to want */
+static int
+take_bytes(IoBuf *q, int sock, size_t want, char **p, size_t *n)
+{
+    size_t avail = q->end - q->start;
+    if (avail == 0) {
+        return q->eof ? -1 : 0;
+    }
+    if (avail < want && !sock && !q->eof) {
+        return 0;
+    }
+    *p = q->b + q->start;
+    *n = avail < want ? avail : want;
+    q->start += *n;
+    return 1;
+}
+
+static void io_wait_file(FILE *fp);
+
+/* read(f) of a stream, by the main thread: 1 with the line in *out, 0 at
+ * end of file */
+int
+rt_stream_readline(File *f, Desc *out)
+{
+    int fd = stream_fd(f), r;
+    IoBuf *q = iobuf(f, fd);
+    char *p;
+    size_t n;
+    io_wait_file(f->fp);
+    while ((r = take_line(q, (f->status & Fs_Untrans) != 0, &p, &n)) == 0) {
+        fill(q, fd);
+    }
+    if (r < 0) {
+        if (q->err) {
+            k_errno = q->err;
+        }
+        return 0;
+    }
+    *out = rt_strdup(p, (word)n);
+    return 1;
+}
+
+/* reads(f, n) of a stream, by the main thread */
+int
+rt_stream_reads(File *f, word want, Desc *out)
+{
+    int fd = stream_fd(f), r;
+    IoBuf *q = iobuf(f, fd);
+    char *p;
+    size_t n;
+    io_wait_file(f->fp);
+    while ((r = take_bytes(q, (f->status & Fs_Socket) != 0, (size_t)want, &p, &n)) == 0) {
+        fill(q, fd);
+    }
+    if (r < 0) {
+        if (q->err) {
+            k_errno = q->err;
+        }
+        return 0;
+    }
+    *out = rt_strdup(p, (word)n);
+    return 1;
+}
+
+/* ready(f, n) of a stream: the bytes it has without waiting, up to n (all
+ * of them for n = 0); 0 if none */
+int
+rt_stream_ready(File *f, word want, Desc *out)
+{
+    int fd = stream_fd(f);
+    IoBuf *q = iobuf(f, fd);
+    size_t avail;
+    io_wait_file(f->fp);
+    if (q->end == q->start && !q->eof) {
+        struct timeval tv = {0, 0};
+        fd_set rs;
+        FD_ZERO(&rs);
+        FD_SET(fd, &rs);
+        if (select(fd + 1, &rs, NULL, NULL, &tv) == 1) {
+            fill(q, fd);
+        }
+    }
+    avail = q->end - q->start;
+    if (avail == 0) {
+        return 0;
+    }
+    if (want > 0 && (size_t)want < avail) {
+        avail = (size_t)want;
+    }
+    *out = rt_strdup(q->b + q->start, (word)avail);
+    q->start += avail;
+    return 1;
+}
+
+/* does a read of stream f have data (or end of file) waiting in its
+ * buffer? (select) */
+int
+rt_stream_buffered(File *f)
+{
+    int fd = stream_fd(f);
+    IoBuf *q;
+    if (fd < 0 || fd >= nbufs || !(q = bufs[fd]) || q->owner != f) {
+        return 0;
+    }
+    return q->end > q->start || q->eof;
+}
+
+/* close(f): its buffer goes (after any helper is done with the file) */
+void
+rt_stream_close(File *f)
+{
+    int fd;
+    if (!(f->status & Fs_IoStream) || !f->fp) {
+        return;
+    }
+    io_wait_file(f->fp);
+    fd = stream_fd(f);
+    if (fd >= 0 && fd < nbufs && bufs[fd]) {
+        free(bufs[fd]->b);
+        free(bufs[fd]);
+        bufs[fd] = NULL;
+    }
+}
+
 #ifdef ICNC_THREADS
+# include <poll.h>
 # include <pthread.h>
 # include <signal.h>
-# include <stdlib.h>
-# include <string.h>
 # include <time.h>
 
 # define NHELPERS 4
@@ -62,22 +351,27 @@ rt_io_mayblock(File *f)
 typedef struct Job {
     struct Job *next;
     int op;      /* IO_LINE, IO_READS */
-    FILE *fp;    /* the file (with sock, fd, for a socket) */
-    int fd, sock, untrans;
+    FILE *fp;    /* the file */
+    int fd;      /* its descriptor (a stream's, or a socket's) */
+    int stream;  /* read through q by the poll helper */
+    IoBuf *q;    /* the stream's buffer */
+    int sock, untrans;
     size_t want; /* reads(): at most this many bytes */
     void *thread;
-    char *buf; /* the result: bytes, count, whether there was one */
+    char *buf;   /* the result: bytes, count, whether there was one */
     size_t len;
     int ok, err;
 } Job;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t work = PTHREAD_COND_INITIALIZER; /* a job to do */
+static pthread_cond_t work = PTHREAD_COND_INITIALIZER; /* a job for the pool */
 static pthread_cond_t done = PTHREAD_COND_INITIALIZER; /* a job finished */
-static Job *todo, *todo_tail;                          /* submitted, in order */
+static Job *todo, *todo_tail;                          /* the pool's, in order */
 static Job *active[NHELPERS];                          /* being performed */
+static Job *streams, *streams_tail;                    /* the poll helper's, in order */
 static Job *finished, *finished_tail;
-static int nhelpers, npending; /* submitted, not yet drained */
+static int nhelpers, npending, poller;                 /* npending: submitted, not yet drained */
+static int wake[2] = {-1, -1};                         /* a new job for the poll helper */
 
 static char *
 heap_grow(char *old, size_t used, size_t cap)
@@ -90,7 +384,33 @@ heap_grow(char *old, size_t used, size_t cap)
     return nb;
 }
 
-/* is a job on fp being performed? (under mu) */
+static char *
+copy_out(const char *p, size_t n)
+{
+    char *b = heap_grow(NULL, 0, n ? n : 1);
+    memcpy(b, p, n);
+    return b;
+}
+
+/* a finished job, for the main thread (under mu) */
+static void
+finish(Job *j)
+{
+    j->next = NULL;
+    if (finished_tail) {
+        finished_tail->next = j;
+    } else {
+        finished = j;
+    }
+    finished_tail = j;
+    /* the main thread looks at the next safe point (as for the time-slice
+     * timer), or wakes up in the scheduler */
+    __atomic_store_n(&rt_io_ready, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&rt_gc_pending, 1, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&done);
+}
+
+/* is a pool job on fp being performed? (under mu) */
 static int
 busy(FILE *fp)
 {
@@ -102,8 +422,8 @@ busy(FILE *fp)
     return 0;
 }
 
-/* the first submitted job whose file is not busy, taken off the queue
- * (under mu) */
+/* the pool: the first submitted job whose file is not busy, taken off the
+ * queue (under mu) */
 static Job *
 take(void)
 {
@@ -162,18 +482,114 @@ helper(void *arg)
         perform(j);
         pthread_mutex_lock(&mu);
         active[me] = NULL;
-        if (finished_tail) {
-            finished_tail->next = j;
-        } else {
-            finished = j;
-        }
-        finished_tail = j;
-        /* the main thread looks at the next safe point (as for the
-         * time-slice timer), or wakes up in the scheduler */
-        __atomic_store_n(&rt_io_ready, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&rt_gc_pending, 1, __ATOMIC_SEQ_CST);
-        pthread_cond_broadcast(&done);
+        finish(j);
         pthread_cond_broadcast(&work); /* a job on the same file may go now */
+    }
+    return NULL;
+}
+
+/* a stream job's result from its buffer, if the buffer has it: 1 done, 0
+ * more data needed (the buffer belongs to the poll helper meanwhile) */
+static int
+try_stream(Job *j)
+{
+    char *p;
+    size_t n;
+    int r = j->op == IO_LINE ? take_line(j->q, j->untrans, &p, &n)
+                             : take_bytes(j->q, j->sock, j->want, &p, &n);
+    if (r == 0) {
+        return 0;
+    }
+    j->ok = r > 0;
+    if (r > 0) {
+        j->buf = copy_out(p, n);
+        j->len = n;
+    } else {
+        j->err = j->q->err;
+    }
+    return 1;
+}
+
+/* the poll helper: the first job on each stream is its file's current
+ * one; complete those the buffers can, wait with poll for the others'
+ * descriptors (and the wake pipe), read whichever are ready, repeat */
+static void *
+poll_helper(void *arg)
+{
+    struct pollfd *pf = NULL;
+    Job **pj = NULL;
+    int cap = 0;
+    (void)arg;
+    pthread_mutex_lock(&mu);
+    for (;;) {
+        int n = 0;
+        Job *prev = NULL, *j, *next;
+        /* complete what the buffers can; the rest wait for data */
+        for (j = streams; j; j = next) {
+            Job *k;
+            next = j->next;
+            for (k = streams; k != j && k->fp != j->fp; k = k->next) {
+            }
+            if (k != j) { /* not its file's first job */
+                prev = j;
+                continue;
+            }
+            if (try_stream(j)) {
+                if (prev) {
+                    prev->next = next;
+                } else {
+                    streams = next;
+                }
+                if (streams_tail == j) {
+                    streams_tail = prev;
+                }
+                finish(j);
+                next = streams; /* a later job on the file is now first */
+                prev = NULL;
+                n = 0;
+                continue;
+            }
+            prev = j;
+        }
+        for (j = streams; j; j = j->next) {
+            Job *k;
+            for (k = streams; k != j && k->fp != j->fp; k = k->next) {
+            }
+            if (k != j) {
+                continue;
+            }
+            if (n + 2 > cap) {
+                cap = cap * 2 + 16;
+                pf = realloc(pf, (size_t)cap * sizeof *pf);
+                pj = realloc(pj, (size_t)cap * sizeof *pj);
+                if (!pf || !pj) {
+                    rt_fatal("out of memory (poll helper)");
+                }
+            }
+            pf[n].fd = j->fd;
+            pf[n].events = POLLIN;
+            pf[n].revents = 0;
+            pj[n] = j;
+            n++;
+        }
+        pf[n].fd = wake[0];
+        pf[n].events = POLLIN;
+        pf[n].revents = 0;
+        pthread_mutex_unlock(&mu);
+        while (poll(pf, (nfds_t)n + 1, -1) < 0 && errno == EINTR) {
+        }
+        if (pf[n].revents) {
+            char c[64];
+            while (read(wake[0], c, sizeof c) == (ssize_t)sizeof c) {
+            }
+        }
+        /* the buffers of these jobs' files belong to this thread */
+        for (int i = 0; i < n; i++) {
+            if (pf[i].revents) {
+                fill(pj[i]->q, pj[i]->fd);
+            }
+        }
+        pthread_mutex_lock(&mu);
     }
     return NULL;
 }
@@ -183,19 +599,32 @@ static int
 start(void)
 {
     sigset_t all, old;
+    pthread_t t;
     if (nhelpers > 0) {
         return 1;
     }
+    if (pipe(wake) != 0) {
+        return 0;
+    }
+    /* the wake pipe never blocks the main thread */
+    fcntl(wake[0], F_SETFL, fcntl(wake[0], F_GETFL) | O_NONBLOCK);
+    fcntl(wake[1], F_SETFL, fcntl(wake[1], F_GETFL) | O_NONBLOCK);
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, &old); /* helpers inherit: no signals */
     for (int i = 0; i < NHELPERS; i++) {
-        pthread_t t;
         if (pthread_create(&t, NULL, helper, (void *)(intptr_t)i) == 0) {
             pthread_detach(t);
             nhelpers++;
         }
     }
+    if (nhelpers > 0 && pthread_create(&t, NULL, poll_helper, NULL) == 0) {
+        pthread_detach(t);
+        poller = 1;
+    }
     pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (!poller) {
+        nhelpers = 0; /* (both kinds or none) */
+    }
     return nhelpers > 0;
 }
 
@@ -215,14 +644,32 @@ rt_io_submit(int op, File *f, word n, void *thread)
     j->untrans = (f->status & Fs_Untrans) != 0;
     j->want = (size_t)n;
     j->thread = thread;
+    if (rt_io_stream(f)) {
+        j->stream = 1;
+        j->fd = stream_fd(f);
+        j->q = iobuf(f, j->fd); /* (made here: the table is the main thread's) */
+    }
     pthread_mutex_lock(&mu);
+    npending++;
+    if (j->stream) {
+        if (streams_tail) {
+            streams_tail->next = j;
+        } else {
+            streams = j;
+        }
+        streams_tail = j;
+        pthread_mutex_unlock(&mu);
+        if (write(wake[1], "", 1) < 0) {
+            /* full: the poll helper is about to look anyway */
+        }
+        return 1;
+    }
     if (todo_tail) {
         todo_tail->next = j;
     } else {
         todo = j;
     }
     todo_tail = j;
-    npending++;
     pthread_cond_signal(&work);
     pthread_mutex_unlock(&mu);
     return 1;
@@ -285,28 +732,54 @@ rt_io_wait(word ms)
     pthread_mutex_unlock(&mu);
 }
 
-/* close(): wait until no job on fp is waiting or being performed */
-void
-rt_io_quiesce(FILE *fp)
+/* is any job on fp waiting or running? (under mu) */
+static int
+pending_on(FILE *fp)
+{
+    if (busy(fp)) {
+        return 1;
+    }
+    for (Job *j = todo; j; j = j->next) {
+        if (j->fp == fp) {
+            return 1;
+        }
+    }
+    for (Job *j = streams; j; j = j->next) {
+        if (j->fp == fp) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* wait until no job on fp is waiting or running (the main thread, before
+ * reading or closing the file itself) */
+static void
+io_wait_file(FILE *fp)
 {
     if (nhelpers == 0) {
         return;
     }
     pthread_mutex_lock(&mu);
-    for (;;) {
-        int waiting = busy(fp);
-        for (Job *j = todo; j && !waiting; j = j->next) {
-            waiting = j->fp == fp;
-        }
-        if (!waiting) {
-            break;
-        }
+    while (pending_on(fp)) {
         pthread_cond_wait(&done, &mu);
     }
     pthread_mutex_unlock(&mu);
 }
 
+void
+rt_io_quiesce(FILE *fp)
+{
+    io_wait_file(fp);
+}
+
 #else /* no helper threads: every read is made directly */
+
+static void
+io_wait_file(FILE *fp)
+{
+    (void)fp;
+}
 
 int
 rt_io_submit(int op, File *f, word n, void *thread)

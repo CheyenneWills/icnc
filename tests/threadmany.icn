@@ -1,0 +1,28 @@
+# threadmany.icn -- eight threads each waiting for a pipe that answers
+# after a second all wait at once: the whole takes about a second, not
+# two or more
+global results
+procedure reader(i)
+    local p
+    p := open("sleep 1; echo reader " || i, "p")
+    results[i] := read(p)
+    close(p)
+end
+procedure main()
+    local T, i, w0, t
+    results := table()
+    T := []
+    w0 := msnow()
+    every i := 1 to 8 do put(T, spawn(create reader(i)))
+    every wait(!T)
+    t := msnow() - w0
+    every i := 1 to 8 do writes(results[i], "; ")
+    write()
+    write("all waited at once: ", if t < 1800 then "yes" else "no")
+    write(&errout, t, "ms")
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

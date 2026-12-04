@@ -1364,6 +1364,9 @@ FUNC(fdup)
 static int
 buffered_input(File *f)
 {
+    if (f->fp && rt_io_stream(f)) { /* pipes and sockets: icnc's buffer (rt_helper.c) */
+        return rt_stream_buffered(f);
+    }
     return f->fp && !(f->status & Fs_Socket) && f->fp->_IO_read_ptr < f->fp->_IO_read_end;
 }
 
@@ -1375,6 +1378,14 @@ FUNC(ready)
     word n = ISNULLARG(1) ? 0 : get_int(&argv[1]);
     if (!(f->status & Fs_Read)) {
         rt_error(212, fa);
+    }
+    /* a socket (unbuffered in Unicon): first what icnc's buffer holds; a
+     * pipe with buffered input is error 1048, as for Unicon's stdio buffer */
+    if (f->fp && rt_io_stream(f)) {
+        if (f->status & Fs_Socket) {
+            return rt_stream_ready(f, n, res) ? S_Ret : S_Fail;
+        }
+        rt_io_quiesce(f->fp);
     }
     if (buffered_input(f)) {
         rt_error(1048, fa);

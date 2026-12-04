@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stage 1 is implemented (`runtime/rt_helper.c`, the `W_Io` wait
-in `runtime/rt_thread.ticn`, `read` and `reads` in `runtime/rt_io.ticn`).
-Section 8 says what it settled.
+Status: stages 1 and 2 are implemented (`runtime/rt_helper.c`, the `W_Io`
+wait in `runtime/rt_thread.ticn`, `read` and `reads` in
+`runtime/rt_io.ticn`).  Sections 8 and 10 say what they settled.
 
 ## 1. Why
 
@@ -97,41 +97,46 @@ instead of `gethostbyname`).
 
 ## 6. Stages
 
-Each stage is usable and verified on its own.
+Each stage is usable and verified on its own.  The order was revised
+after stage 1 (section 9).
 
-1. **The framework and reading.**  The job and completion queues, a small
-   pool of helpers (started at the first `spawn`), `W_Io`, the change to
-   `schedule`, the busy rule, the `THREADS` build option.  Operations:
-   `read`, `reads` and `!f` on pipes, sockets, terminals and devices.
-   Tests: two threads, one blocked reading a pipe while the other computes
-   and writes to it; the same with sockets; and the full suite with
-   threads off.
-2. **Processes.**  Waiting for a child (`wait`, the end of `system()` and of
-   a pipe opened with `open(..., "p")`).
-3. **Network set-up.**  Connecting, accepting and host-name lookup (`open`
-   of `"n"`, `"na"`, `"nl"` files, `getaddrinfo`).
-4. **Messaging and SQL.**  The HTTP/HTTPS, SMTP and POP exchanges of
-   messaging files and ODBC queries, which can wait on the network for
-   long.
-5. **Writing** to pipes and sockets that can fill up.
-6. **Optional, later, each to be discussed:** a timer thread in place of
-   the time-slice signal (which interrupts system calls); and collector
-   work that can run beside the program, such as returning freed memory to
-   the C library.  These touch the collector and are not part of the
-   "safe" stages.
+1. **The framework and reading** (done, section 8): the queues, a pool
+   of helpers, `W_Io`, the scheduler's wait, the busy rule, `THREADS`;
+   `read` and `reads` of pipes, sockets, terminals and devices.
+2. **Pipes and sockets by readiness** (done, section 10).  One helper waits with `poll` on
+   every pipe and socket that a green thread is reading, and reads
+   whichever is ready, so any number of threads can wait at once (the
+   pool stays for what cannot be polled).  Handed-off reads of pipes and
+   sockets use the descriptor and a small buffer of icnc's own per file,
+   not the C library's `FILE`, whose lock would otherwise be held during
+   the wait and stop a writer on the same file.
+3. **A timer thread** in place of the time-slice signal, which interrupts
+   system calls (`EINTR`) in the libraries the later stages use.  It
+   keeps the signal's meaning (10 ms of the process's processor time) and
+   sets the same flags; `THREADS=no` keeps the signal.
+4. **Processes**: waiting for a child (`wait`, `system()`, closing a pipe).
+5. **Network set-up**: connecting, accepting, host-name lookup.
+6. **Messaging and SQL**: the exchanges of messaging files and ODBC
+   queries.
+7. **Writing** to pipes and sockets that can fill up.
+8. **`!f`**: the file generator, which compiled code runs inline and so
+   cannot park a thread today: compiled code's handling of operators and
+   generator resumption learns that a thread waits.  (Everything stays on
+   the main thread: no thread-safety concern.)
 
 Not planned: running Icon threads in parallel, which would need every
 runtime global per thread, locking around the heap, and a collector that
-stops all threads.
+stops all threads; and collector work in helper threads, which touches the
+collector.
 
-## 7. Open questions
+## 7. Decisions
 
-- The pool size: a fixed few (for example 4), or growing with demand up to
-  a limit?
-- Whether a regular file on a slow or network file system should count as
-  "may block".
-- Timeouts: Unicon has none on these operations, but a parked read could
-  be given one later at no extra cost.
+- Pool size: the pool (4 threads) is for operations that cannot be
+  polled; pipes and sockets are waited on together by one helper (stage
+  2), so their number is not limited by the pool.
+- Regular files are treated as fast; `ICNC_IO_HANDOFF=all` makes every
+  read of a file a hand-off (for slow or network file systems).
+- No timeouts or other extensions: strict compatibility with Unicon.
 
 ## 8. Stage 1 as implemented
 
@@ -160,3 +165,39 @@ stops all threads.
   waits for a slow pipe, against its speed alone (with helpers it keeps
   computing, as under Unicon; without, the whole program waits).  A
   `THREADS=no` build reads as before, so that test reports "no" there.
+
+## 9. Why the order changed
+
+Stage 1 showed two limits: with a pool of four, a fifth thread's read
+waits behind the others even when its data has arrived; and a helper
+blocked reading a `FILE` holds that `FILE`'s lock, so a write to the same
+pipe or socket from another thread stops the program until the read
+ends.  Both are settled by reading pipes and sockets by readiness through
+their descriptors (stage 2), before more operations are handed off.  The
+timer thread comes next because the messaging and SQL libraries handle
+interrupted system calls less carefully than icnc's own code.
+
+## 10. Stage 2 as implemented
+
+- **Streams.**  A pipe or socket (not UDP) is a *stream*: every read of
+  it (`read`, `reads`, `ready`, and `select`'s test for buffered input)
+  goes through a buffer of icnc's own, filled with `read(2)` on the
+  descriptor, with or without threads, so the direct and handed-off reads
+  always agree.  Its `FILE` is used only to write.  A buffer records the
+  file it belongs to, since descriptors are reused, and goes when the
+  file is closed.
+- **The poll helper.**  Handed-off reads of streams go to one helper that
+  waits with `poll` on every stream being read (and a pipe that announces
+  new jobs), completes each read from its file's buffer when data
+  arrives, and queues it like the pool's.  The first job on a file is its
+  current one; its buffer belongs to the helper until it finishes.  Eight
+  threads each waiting for a pipe that answers after a second now take a
+  second in all (`tests/threadmany.icn`; eight seconds before helper
+  threads).
+- **The pool** (four threads) still reads terminals and devices through
+  their `FILE`, and, with `ICNC_IO_HANDOFF=all`, regular files.
+- **Compatibility.**  `ready` on a socket returns what icnc's buffer holds
+  first (Unicon reads sockets unbuffered, so the bytes are the ones it
+  would return); on a pipe with buffered input it is error 1048, as for
+  Unicon's `stdio` buffer.  `tests/pipeio.icn` checks line ends, long
+  lines, `reads` sizes and mixed reads against Unicon.

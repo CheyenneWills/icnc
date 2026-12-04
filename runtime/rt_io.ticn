@@ -22,6 +22,9 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_io_stream(*File) : int32         # pipes and sockets (rt_helper.c)
+external rt_stream_reads(*File, word, *Desc) : int32
+external rt_stream_close(*File)
 external rt_io_handoff(int32, *File, word, *Desc) : int32   # helper threads (rt_thread.ticn)
 external rt_io_quiesce(*byte)
 external rt_str_alloc(uword) : *byte    # string memory (rt_str.ticn)
@@ -206,6 +209,11 @@ function .reads
         return S_Fail
     }
     if rt_io_handoff(IO_READS, f, n, res) ~= 0 then return S_Block
+    # a pipe or socket: icnc's buffer (rt_helper.c)
+    if rt_io_stream(f) ~= 0 then {
+        if rt_stream_reads(f, n, res) ~= 0 then return S_Ret
+        return S_Fail
+    }
     buf := rt_str_alloc(n)
     if iand(f.status, Fs_Socket) ~= 0 then {
         # a socket returns what has arrived, up to n bytes
@@ -324,6 +332,7 @@ function .close
     }
     if \f.fp & f.fp ~= stdin & f.fp ~= stdout & f.fp ~= stderr then {
         rt_io_quiesce(f.fp)                        # no helper reading it
+        rt_stream_close(f)                         # a pipe's or socket's buffer
         if iand(f.status, Fs_Pipe) ~= 0 then {
             fflush(stdout)
             st := pclose(f.fp)
