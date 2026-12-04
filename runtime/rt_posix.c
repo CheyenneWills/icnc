@@ -2142,6 +2142,11 @@ tick(int sig)
 void
 rt_timeslice(int on)
 {
+    /* with helper threads, a timer thread (rt_helper.c): no signal to
+     * interrupt system calls */
+    if (rt_timer_thread(on)) {
+        return;
+    }
     struct itimerval it;
     memset(&it, 0, sizeof it);
     if (on) {

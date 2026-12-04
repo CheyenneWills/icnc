@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stages 1 and 2 are implemented (`runtime/rt_helper.c`, the `W_Io`
+Status: stages 1 to 3 are implemented (`runtime/rt_helper.c`, the `W_Io`
 wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8 and 10 say what they settled.
+`runtime/rt_io.ticn`).  Sections 8, 10 and 11 say what they settled.
 
 ## 1. Why
 
@@ -110,7 +110,7 @@ after stage 1 (section 9).
    sockets use the descriptor and a small buffer of icnc's own per file,
    not the C library's `FILE`, whose lock would otherwise be held during
    the wait and stop a writer on the same file.
-3. **A timer thread** in place of the time-slice signal, which interrupts
+3. **A timer thread** (done, section 11) in place of the time-slice signal, which interrupts
    system calls (`EINTR`) in the libraries the later stages use.  It
    keeps the signal's meaning (10 ms of the process's processor time) and
    sets the same flags; `THREADS=no` keeps the signal.
@@ -201,3 +201,29 @@ interrupted system calls less carefully than icnc's own code.
   would return); on a pipe with buffered input it is error 1048, as for
   Unicon's `stdio` buffer.  `tests/pipeio.icn` checks line ends, long
   lines, `reads` sizes and mixed reads against Unicon.
+
+## 11. Stage 3 as implemented
+
+With `THREADS=yes`, the time slice of Unicon's threads comes from a timer
+thread (`rt_timer_thread`, `runtime/rt_helper.c`) instead of the
+`SIGVTALRM` signal: it looks every 2 ms at the process's processor time
+(`CLOCK_PROCESS_CPUTIME_ID`) and, after each 10 ms of it, sets
+`rt_preempt` and `rt_gc_pending`, exactly as the signal handler did.  It
+starts with the first thread and idles while no threads run.  No signal
+interrupts system calls any more.  Two compute-bound threads switch about
+every 10 ms, as before (29 switches in 0.33 s, against 33 with the
+signal).  `THREADS=no` keeps the signal.
+
+## 12. The collector: what was tried
+
+Only work that nothing on the main thread touches until it ends can go
+to a helper without changing the collector.  Marking (shared mark bits),
+sweeping into free lists and string gaps (the main thread allocates from
+them at once) do not qualify; releasing memory that is already dead (large
+objects, emptied string areas, large strings) does.  Handing those
+`free()` calls to a releaser thread was implemented and measured: no
+difference, within noise, on a program with 87 collections freeing large
+blocks (3.78 s either way), nor on one freeing 12,000 blocks of 3 MB
+(6.45 s either way).  Release is not where collections spend their time,
+so it was not kept.  A parallel marker would be the next step, but it
+needs atomic mark bits and so is outside the safe stages.

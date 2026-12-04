@@ -594,6 +594,79 @@ poll_helper(void *arg)
     return NULL;
 }
 
+/* ---------------------------------------------------------------------
+ * The time slice of Unicon's threads (doc/threads.md stage 3): a thread
+ * that, after each 10ms of the process's processor time, sets the flags
+ * the time-slice signal set (rt_preempt, rt_gc_pending), so the next safe
+ * point may switch threads.  No signal interrupts system calls.
+ */
+static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t tcv = PTHREAD_COND_INITIALIZER;
+static int timer_on, timer_started;
+
+static long long
+cpu_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void *
+timer_main(void *arg)
+{
+    extern volatile int rt_preempt;
+    long long last;
+    struct timespec pause = {0, 2000000}; /* look every 2ms */
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&tmu);
+        while (!timer_on) {
+            pthread_cond_wait(&tcv, &tmu);
+        }
+        pthread_mutex_unlock(&tmu);
+        last = cpu_ns();
+        while (__atomic_load_n(&timer_on, __ATOMIC_SEQ_CST)) {
+            long long now;
+            nanosleep(&pause, NULL);
+            now = cpu_ns();
+            if (now - last >= 10000000LL) {
+                __atomic_store_n(&rt_preempt, 1, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&rt_gc_pending, 1, __ATOMIC_SEQ_CST);
+                last = now;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* start (on) or stop the time slice; 0 if there is no timer thread (the
+ * caller uses the signal) */
+int
+rt_timer_thread(int on)
+{
+    if (!timer_started) {
+        sigset_t all, old;
+        pthread_t t;
+        if (!on) {
+            return 1;
+        }
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, &old);
+        timer_started = pthread_create(&t, NULL, timer_main, NULL) == 0;
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (!timer_started) {
+            return 0;
+        }
+        pthread_detach(t);
+    }
+    pthread_mutex_lock(&tmu);
+    __atomic_store_n(&timer_on, on, __ATOMIC_SEQ_CST);
+    pthread_cond_signal(&tcv);
+    pthread_mutex_unlock(&tmu);
+    return 1;
+}
+
 /* start the helpers, the first time; 0 if none could be started */
 static int
 start(void)
@@ -774,6 +847,13 @@ rt_io_quiesce(FILE *fp)
 }
 
 #else /* no helper threads: every read is made directly */
+
+int
+rt_timer_thread(int on)
+{
+    (void)on;
+    return 0; /* the time-slice signal */
+}
 
 static void
 io_wait_file(FILE *fp)

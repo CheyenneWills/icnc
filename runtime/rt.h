@@ -446,6 +446,7 @@ int rt_stream_reads(File *f, word want, Desc *out);
 int rt_stream_ready(File *f, word want, Desc *out);
 int rt_stream_buffered(File *f);
 void rt_stream_close(File *f);
+int rt_timer_thread(int on);
 int rt_io_submit(int op, File *f, word n, void *thread);
 void rt_io_poll(void);
 int rt_io_pending(void);
