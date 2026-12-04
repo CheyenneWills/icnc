@@ -21,5 +21,13 @@ sleep 1
 sleep 0.2
 cat "$W/mail.out" "$W/pop.out" >> "$W/got" 2>/dev/null
 [ -n "$SAVE" ] && cp "$W/got" messaging.std
-if cmp -s messaging.std "$W/got"; then echo "passed 1, failed 0"
-else echo "FAIL messaging"; diff messaging.std "$W/got" | head -20; exit 1; fi
+pass=0 fail=
+if cmp -s messaging.std "$W/got"; then pass=1
+else fail=messaging; echo "FAIL messaging"; diff messaging.std "$W/got" | head -20; fi
+# messaging in threads (the servers' mail and POP state as left above)
+"$ICNC" -U -unicon -o "$W/threadmsg" threadmsg.icn || { echo "FAIL threadmsg (compile)"; exit 1; }
+(cd "$W" && UNICON_SMTPSERVER=127.0.0.1:18025 UNICON_USERADDRESS=me@here timeout 20 ./threadmsg) > "$W/tgot" 2>&1
+[ -n "$SAVE" ] && cp "$W/tgot" threadmsg.std
+if cmp -s threadmsg.std "$W/tgot"; then pass=$((pass + 1))
+else fail="$fail threadmsg"; echo "FAIL threadmsg"; diff threadmsg.std "$W/tgot" | head -20; fi
+if [ -z "$fail" ]; then echo "passed $pass, failed 0"; else echo "passed $pass, failed:$fail"; exit 1; fi

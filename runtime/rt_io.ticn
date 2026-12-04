@@ -22,6 +22,7 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_msg_handoff(*File, word, int32, *Desc) : int32   # messaging reads on a helper (rt_msg.c)
 external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (rt_func.c)
 external rt_errtext_num(int32)
 external rt_cmd_found(*byte) : int32      # open() of a pipe, Unicon (rt_posix.c, rt_helper.c)
@@ -201,6 +202,8 @@ function .read
     }
     if nullarg(nargs, argv, 0) ~= 0 then f := k_input.v else f := getfile(argv[0])
     # with threads, a read that may block goes to a helper (rt_thread.ticn)
+    if iand(f.status, Fs_Read + Fs_Messaging) = Fs_Read + Fs_Messaging &
+       rt_msg_handoff(f, 0, 1, res) ~= 0 then return S_Block      # (rt_msg.c)
     if iand(f.status, Fs_Read) ~= 0 & iand(f.status, Fs_Dir + SPECIAL_IN) = 0 & \f.fp &
        rt_io_handoff(IO_LINE, f, 0, res) ~= 0 then return S_Block
     if file_readline(f, res) ~= 0 then return S_Ret
@@ -221,6 +224,7 @@ function .reads
         return S_Fail
     }
     if iand(f.status, SPECIAL_IN) ~= 0 then {
+        if iand(f.status, Fs_Messaging) ~= 0 & rt_msg_handoff(f, n, 0, res) ~= 0 then return S_Block
         if rt_special_reads(f, n, res) ~= 0 then return S_Ret
         return S_Fail
     }

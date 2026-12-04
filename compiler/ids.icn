@@ -104,6 +104,7 @@ $define IO_PEEK                 6       # open() of a pipe (Unicon): its first b
 $define IO_ACCEPT               7       # open(s, "na"): accept
 $define IO_CONNECT              8       # open(s, "n"): look up, connect
 $define IO_GETHOST              9       # gethost(name): look up
+$define IO_CALL                 10      # a C function on a helper, then one on the main thread
 
 # a Proc's flags (rt.h PF_Raw 1, PF_Extern 2)
 $define PF_Icon                 4       # a built-in Arizona Icon 9.5 has

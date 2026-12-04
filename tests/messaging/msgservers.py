@@ -6,6 +6,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         n = int(self.headers.get('Content-Length', 0)); body = self.rfile.read(n)
         out = b"posted:" + body + b"\nagent:" + self.headers.get('User-Agent','').encode() + b"\nx:" + self.headers.get('X-Test','').encode() + b"\n"
         self.send_response(200); self.send_header('Content-Length', str(len(out))); self.end_headers(); self.wfile.write(out)
+    def do_GET(self):
+        if self.path == '/slow':     # (threadmsg.icn: a reply a second late)
+            import time; time.sleep(1)
+            out = b"slow reply\n"
+            self.send_response(200); self.send_header('Content-Length', str(len(out))); self.end_headers(); self.wfile.write(out)
+            return
+        super().do_GET()
     def log_message(self, *a): pass
 socketserver.ThreadingTCPServer.allow_reuse_address = True
 def serve_http(port, tls):

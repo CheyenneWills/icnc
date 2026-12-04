@@ -1,0 +1,4 @@
+procedure slowquery: count 3000000, then no more rows, close file
+kept computing during the query: yes
+procedure rows: 3 2 1 and bad sql fails
+open of a missing database: fails

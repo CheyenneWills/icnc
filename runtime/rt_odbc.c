@@ -136,6 +136,7 @@ getdb(File *f)
         Desc d = mkptr(D_File, f);
         rt_error(1100, &d);
     }
+    rt_io_quiesce((FILE *)f->aux); /* a helper may have it (doc/threads.md stage 6) */
     return f->aux;
 }
 
@@ -164,6 +165,51 @@ endselect(Db *db)
     db->colname = NULL;
     db->coltype = NULL;
     db->ncols = 0;
+}
+
+/* open(dsn, "o"): connect (a helper may run this); 1 if connected, else
+ * db is freed */
+typedef struct {
+    Db *db;
+    char *user, *pass;
+} OpenArg;
+
+static Desc register_db(Db *db, Desc name);
+
+static int
+connect_call(void *arg)
+{
+    OpenArg *a = arg;
+    Db *db = a->db;
+    int ok = SQL_SUCCEEDED(odbc.AllocHandle(SQL_HANDLE_DBC, odbc.env, &db->dbc)) &&
+             SQL_SUCCEEDED(odbc.Connect(db->dbc, (SQLCHAR *)db->dsn, SQL_NTS, (SQLCHAR *)(a->user ? a->user : ""),
+                                        SQL_NTS, (SQLCHAR *)(a->pass ? a->pass : ""), SQL_NTS));
+    free(a->user);
+    free(a->pass);
+    if (!ok) {
+        if (db->dbc) {
+            odbc.FreeHandle(SQL_HANDLE_DBC, db->dbc);
+        }
+        free(db->dsn);
+        free(db->table);
+        free(db);
+    }
+    return ok;
+}
+
+static void
+open_done(void *t, void *arg, int ok)
+{
+    OpenArg *a = arg;
+    Db *db = a->db;
+    free(a);
+    if (!ok) {
+        rt_io_finish_int(t, 0, 0, 0);
+        return;
+    }
+    Desc *d = rt_io_dest(t); /* the name, kept there by rt_odbc_open */
+    *d = register_db(db, *d);
+    rt_io_finish_val(t, d);
 }
 
 int
@@ -196,25 +242,35 @@ rt_odbc_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
     } else if (extra == 1 && !IsNull(argv[2])) {
         user = dupdesc(&argv[2]);
     }
+    OpenArg *a = calloc(1, sizeof *a);
     Db *db = calloc(1, sizeof *db);
     db->dsn = strdup(rt_cname(&name));
     db->table = table;
-    int ok = SQL_SUCCEEDED(odbc.AllocHandle(SQL_HANDLE_DBC, odbc.env, &db->dbc)) &&
-             SQL_SUCCEEDED(odbc.Connect(db->dbc, (SQLCHAR *)db->dsn, SQL_NTS,
-                                        (SQLCHAR *)(user ? user : ""), SQL_NTS,
-                                        (SQLCHAR *)(pass ? pass : ""), SQL_NTS));
-    free(user);
-    free(pass);
-    if (!ok) {
-        if (db->dbc) {
-            odbc.FreeHandle(SQL_HANDLE_DBC, db->dbc);
-        }
-        free(db->dsn);
-        free(db->table);
-        free(db);
+    db->row = nulldesc;
+    a->db = db;
+    a->user = user;
+    a->pass = pass;
+    /* with threads, the connection is a helper's; the thread waits (name
+     * is kept in res meanwhile) */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_call(connect_call, open_done, a, db, t)) {
+        *res = name;
+        rt_io_park(res);
+        return S_Block;
+    }
+    if (!connect_call(a)) {
+        free(a);
         return S_Fail;
     }
-    db->row = nulldesc;
+    free(a);
+    *res = register_db(db, name);
+    return S_Ret;
+}
+
+/* the open database's file (on the main thread) */
+static Desc
+register_db(Db *db, Desc name)
+{
     if (nopen == capopen) {
         capopen = capopen ? 2 * capopen : 8;
         open_dbs = realloc(open_dbs, sizeof(Db *) * (size_t)capopen);
@@ -225,17 +281,37 @@ rt_odbc_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
     open_dbs[nopen++] = db;
     File *f = rt_file_new(NULL, name, Fs_ODBC | Fs_Read | Fs_Write);
     f->aux = db;
-    *res = mkptr(D_File, f);
+    return mkptr(D_File, f);
+}
+
+/* disconnect and free db (a helper may run this) */
+static int
+disconnect_call(void *arg)
+{
+    Db *db = arg;
+    odbc.Disconnect(db->dbc);
+    odbc.FreeHandle(SQL_HANDLE_DBC, db->dbc);
+    free(db->dsn);
+    free(db->table);
+    free(db);
     return S_Ret;
 }
 
+static void
+close_done(void *t, void *arg, int r)
+{
+    (void)arg, (void)r;
+    rt_io_finish_val(t, rt_io_dest(t)); /* the file (close's result) */
+}
+
 int
-rt_odbc_close(File *f)
+rt_odbc_close(File *f, Desc *res)
 {
     Db *db = f->aux;
     if (!db) {
         return S_Ret;
     }
+    rt_io_quiesce((FILE *)db);
     endselect(db);
     for (int i = 0; i < nopen; i++) {
         if (open_dbs[i] == db) {
@@ -243,13 +319,15 @@ rt_odbc_close(File *f)
             break;
         }
     }
-    odbc.Disconnect(db->dbc);
-    odbc.FreeHandle(SQL_HANDLE_DBC, db->dbc);
-    free(db->dsn);
-    free(db->table);
-    free(db);
     f->aux = NULL;
-    return S_Ret;
+    /* with threads, the disconnection is a helper's */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_call(disconnect_call, close_done, db, db, t)) {
+        *res = mkptr(D_File, f);
+        rt_io_park(res);
+        return S_Block;
+    }
+    return disconnect_call(db);
 }
 
 /* ---------------------------------------------------------------------
@@ -388,22 +466,28 @@ catalog_list(SQLHSTMT st, const char *name, int n, char **fields)
 
 /* sql(db, s): run s; a query's result is the new selection; produces
  * the number of rows affected (-1 if unknown) */
-FUNC(sql)
+typedef struct {
+    Db *db;
+    char *q;
+    SQLLEN n;
+} SqlArg;
+
+/* run a->q on a->db (a helper may run this): 1, with the rows affected in
+ * a->n, or 0 */
+static int
+sql_call(void *arg)
 {
-    UNUSED;
-    File *f = getdbfile(ARG(0));
-    Db *db = getdb(f);
-    char *q = dupdesc(ARG(1));
-    endselect(db);
+    SqlArg *a = arg;
+    Db *db = a->db;
     if (!SQL_SUCCEEDED(odbc.AllocHandle(SQL_HANDLE_STMT, db->dbc, &db->stmt))) {
-        free(q);
-        return S_Fail;
+        free(a->q);
+        return 0;
     }
-    SQLRETURN r = odbc.ExecDirect(db->stmt, (SQLCHAR *)q, SQL_NTS);
-    free(q);
+    SQLRETURN r = odbc.ExecDirect(db->stmt, (SQLCHAR *)a->q, SQL_NTS);
+    free(a->q);
     if (!SQL_SUCCEEDED(r) && r != SQL_NO_DATA) {
         endselect(db);
-        return S_Fail;
+        return 0;
     }
     SQLSMALLINT nc = 0;
     odbc.NumResultCols(db->stmt, &nc);
@@ -417,13 +501,69 @@ FUNC(sql)
         odbc.DescribeCol(db->stmt, (SQLUSMALLINT)(i + 1), cn, sizeof cn, &cl, &db->coltype[i], &cs, &dd, &nl);
         db->colname[i] = strdup((char *)cn);
     }
-    SQLLEN n = -1;
-    odbc.RowCount(db->stmt, &n);
+    a->n = -1;
+    odbc.RowCount(db->stmt, &a->n);
     if (nc == 0) {
         endselect(db);
     }
+    return 1;
+}
+
+static void
+sql_done(void *t, void *arg, int ok)
+{
+    SqlArg *a = arg;
+    rt_io_finish_int(t, ok, (word)a->n, 0);
+    free(a);
+}
+
+FUNC(sql)
+{
+    UNUSED;
+    File *f = getdbfile(ARG(0));
+    Db *db = getdb(f);
+    SqlArg *a = calloc(1, sizeof *a);
+    a->db = db;
+    a->q = dupdesc(ARG(1));
+    endselect(db);
+    /* with threads, the statement runs on a helper; the thread waits */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_call(sql_call, sql_done, a, db, t)) {
+        rt_io_park(res);
+        return S_Block;
+    }
+    int ok = sql_call(a);
+    SQLLEN n = a->n;
+    free(a);
+    if (!ok) {
+        return S_Fail;
+    }
     *res = mkint((word)n);
     return S_Ret;
+}
+
+/* the next row (a helper may run this): 1 if there is one */
+static int
+fetch_call(void *arg)
+{
+    Db *db = arg;
+    return SQL_SUCCEEDED(odbc.Fetch(db->stmt));
+}
+
+static Desc make_row(Db *db);
+
+static void
+fetch_done(void *t, void *arg, int ok)
+{
+    Db *db = arg;
+    if (!ok) {
+        db->row = nulldesc;
+        rt_io_finish_int(t, 0, 0, 0);
+        return;
+    }
+    Desc *d = rt_io_dest(t);
+    *d = make_row(db);
+    rt_io_finish_val(t, d);
 }
 
 /* fetch(db): the next row; fetch(db, col): a column of the current row */
@@ -449,10 +589,28 @@ rt_odbc_fetch(File *f, int nargs, Desc *argv, Desc *res)
         }
         return S_Fail;
     }
-    if (!db->stmt || db->ncols == 0 || !SQL_SUCCEEDED(odbc.Fetch(db->stmt))) {
+    if (!db->stmt || db->ncols == 0) {
         db->row = nulldesc;
         return S_Fail;
     }
+    /* with threads, the fetch waits on a helper; the row is made here after */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_call(fetch_call, fetch_done, db, db, t)) {
+        rt_io_park(res);
+        return S_Block;
+    }
+    if (!fetch_call(db)) {
+        db->row = nulldesc;
+        return S_Fail;
+    }
+    *res = make_row(db);
+    return S_Ret;
+}
+
+/* the current row as a record (on the main thread) */
+static Desc
+make_row(Db *db)
+{
     Desc *vals = malloc(sizeof(Desc) * (size_t)db->ncols);
     for (int i = 0; i < db->ncols; i++) {
         vals[i] = nulldesc;
@@ -466,8 +624,7 @@ rt_odbc_fetch(File *f, int nargs, Desc *argv, Desc *res)
     db->row = mkrecord("row", db->ncols, db->colname, vals);
     rt_poproots(db->ncols);
     free(vals);
-    *res = db->row;
-    return S_Ret;
+    return db->row;
 }
 
 /* a catalog query on a fresh statement */

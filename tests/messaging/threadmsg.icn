@@ -1,0 +1,48 @@
+# -U
+# threadmsg.icn -- messaging in a thread (opening, reading, closing) does
+# not stop the other threads; run by messaging.sh with its local servers
+global result
+procedure slow()
+    local m
+    m := open("http://127.0.0.1:18080/slow", "m") | stop("open failed")
+    result := read(m)
+    close(m)
+end
+procedure mail()
+    local m
+    m := open("mailto:someone@example.com", "m", "Subject: from a thread") | stop("smtp open failed")
+    write(m, "threaded")
+    result := image(close(m)) | "close fails"
+end
+procedure popper()
+    local m
+    m := open("pop://joe:secret@127.0.0.1:18110", "m") | stop("pop open failed")
+    result := *m || " messages, first: " || (read(m) ? tab(find("\n")))
+    close(m)
+end
+procedure refused()
+    result := image(open("http://127.0.0.1:1/x", "m")) | "open fails"
+end
+procedure main()
+    local w0, n, alone, f, t
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+    every f := slow | mail | popper | refused do {
+        result := &null
+        t := spawn(create f())
+        n := 0
+        w0 := msnow()
+        until \result do { n +:= 1; every 1 to 200 }
+        wait(t)
+        write(image(f), ": ", result)
+        if f === slow then
+            write("kept computing during the slow reply: ", if n / real(msnow() - w0) > alone / 4 then "yes" else "no")
+    }
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

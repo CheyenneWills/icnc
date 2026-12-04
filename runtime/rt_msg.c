@@ -64,6 +64,8 @@ typedef struct Msg {
     /* POP */
     int npop, next;
     char **popmsg, *popdel;
+    int st;  /* the file's status (rt_msg_open) */
+    int err; /* a system error (errno) to report on the main thread */
 } Msg;
 
 /* ---------------------------------------------------------------------
@@ -120,13 +122,14 @@ tls_load(void)
     return 1;
 }
 
+/* the TLS library and context v, made on the main thread (before a
+ * helper connects: doc/threads.md stage 6); 0 if there is none */
 static int
-tls_start(Msg *m)
+tls_prepare(int v)
 {
     if (!tls_load()) {
         return 0;
     }
-    int v = m->noverify ? 0 : 1;
     if (!tls.ctx[v]) {
         tls.ctx[v] = tls.ctx_new(tls.client_method());
         if (!tls.ctx[v]) {
@@ -134,6 +137,16 @@ tls_start(Msg *m)
         }
         tls.ctx_default_paths(tls.ctx[v]);
         tls.ctx_set_verify(tls.ctx[v], v ? 1 : 0, NULL); /* SSL_VERIFY_PEER */
+    }
+    return 1;
+}
+
+static int
+tls_start(Msg *m)
+{
+    int v = m->noverify ? 0 : 1;
+    if (tls.loaded <= 0 || !tls.ctx[v]) { /* (tls_prepare failed) */
+        return 0;
     }
     void *s = tls.ssl_new(tls.ctx[v]);
     if (!s) {
@@ -155,8 +168,10 @@ tls_start(Msg *m)
 /* ---------------------------------------------------------------------
  * The connection.
  */
+/* the connection's descriptor, or -1; errors go to m->err (a helper may
+ * run this: the runtime's globals are the main thread's) */
 static int
-tcp_connect(const char *host, int port)
+tcp_connect(Msg *m, const char *host, int port)
 {
     struct addrinfo hints, *ai, *p;
     char ps[16];
@@ -165,7 +180,7 @@ tcp_connect(const char *host, int port)
     snprintf(ps, sizeof ps, "%d", port);
     int rc = getaddrinfo(host, ps, &hints, &ai);
     if (rc != 0) {
-        rt_set_syserr(rc == EAI_SYSTEM ? errno : ENOENT);
+        m->err = rc == EAI_SYSTEM ? errno : ENOENT;
         return -1;
     }
     int fd = -1;
@@ -177,7 +192,7 @@ tcp_connect(const char *host, int port)
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) {
             break;
         }
-        rt_set_syserr(errno);
+        m->err = errno;
         close(fd);
         fd = -1;
     }
@@ -194,7 +209,7 @@ sendall(Msg *m, const char *s, size_t n)
             if (!m->ssl && w < 0 && errno == EINTR) {
                 continue;
             }
-            rt_set_syserr(errno);
+            m->err = errno;
             return 0;
         }
         s += w;
@@ -603,6 +618,7 @@ getmsg(File *f)
         Desc d = mkptr(D_File, f);
         rt_error(1208, &d);
     }
+    rt_io_quiesce((FILE *)f->aux); /* a helper may have it (doc/threads.md stage 6) */
     return f->aux;
 }
 
@@ -619,7 +635,7 @@ smtp_start(Msg *m)
         port = atoi(colon + 1);
     }
     m->host = strdup(server);
-    if ((m->fd = tcp_connect(server, port)) < 0) {
+    if ((m->fd = tcp_connect(m, server, port)) < 0) {
         return 0;
     }
     if (gethostname(me, sizeof me) != 0) {
@@ -629,7 +645,11 @@ smtp_start(Msg *m)
     const char *from = getenv("UNICON_USERADDRESS");
     char deffrom[512];
     if (!from || !*from) {
-        struct passwd *pw = getpwuid(getuid());
+        struct passwd pwb, *pw = NULL;
+        char pwbuf[1024];
+        if (getpwuid_r(getuid(), &pwb, pwbuf, sizeof pwbuf, &pw) != 0) {
+            pw = NULL; /* (getpwuid_r: a helper may run this) */
+        }
         snprintf(deffrom, sizeof deffrom, "%s@%s", pw ? pw->pw_name : "unknown", me);
         from = deffrom;
     }
@@ -675,7 +695,7 @@ static int
 pop_start(Msg *m)
 {
     char cmd[600];
-    if ((m->fd = tcp_connect(m->host, m->port)) < 0) {
+    if ((m->fd = tcp_connect(m, m->host, m->port)) < 0) {
         return 0;
     }
     if (!reply(m)) {
@@ -705,6 +725,62 @@ pop_start(Msg *m)
     return 1;
 }
 
+/* report m's system error, on the main thread */
+static void
+msg_seterr(Msg *m)
+{
+    if (m->err) {
+        rt_set_syserr(m->err);
+        m->err = 0;
+    }
+}
+
+/* connect and start the exchange (a helper may run this); 1 if done */
+static int
+msg_start(void *arg)
+{
+    Msg *m = arg;
+    int ok;
+    m->st = Fs_Messaging | Fs_Read | Fs_Write;
+    switch (m->proto) {
+        case P_SMTP:
+            ok = smtp_start(m);
+            m->st = Fs_Messaging | Fs_Write;
+            break;
+        case P_POP:
+            ok = pop_start(m);
+            m->st = Fs_Messaging | Fs_Read;
+            break;
+        default:
+            ok = (m->fd = tcp_connect(m, m->host, m->port)) >= 0 && (m->proto != P_HTTPS || tls_start(m));
+            if (ok && m->proto == P_FINGER) {
+                const char *u = m->path[0] == '/' ? m->path + 1 : m->path;
+                ok = sendstr(m, u) && sendstr(m, "\r\n");
+                m->sent = 1;
+                m->remain = -1;
+            }
+    }
+    return ok;
+}
+
+/* a helper opened (or failed to open) thread t's messaging file */
+static void
+open_done(void *t, void *arg, int ok)
+{
+    Msg *m = arg;
+    msg_seterr(m);
+    if (!ok) {
+        msg_free(m);
+        rt_io_finish_int(t, 0, 0, 0);
+        return;
+    }
+    Desc *d = rt_io_dest(t); /* the name, kept there by rt_msg_open */
+    File *f = rt_file_new(NULL, *d, m->st);
+    f->aux = m;
+    *d = mkptr(D_File, f);
+    rt_io_finish_val(t, d);
+}
+
 int
 rt_msg_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
 {
@@ -728,44 +804,98 @@ rt_msg_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
         reqappend(&m->req, &m->reqlen, &m->reqcap, StrLoc(s), (size_t)StrLen(s));
         reqappend(&m->req, &m->reqlen, &m->reqcap, "\r\n", 2);
     }
-    int ok, st = Fs_Messaging | Fs_Read | Fs_Write;
-    switch (m->proto) {
-        case P_SMTP:
-            ok = smtp_start(m);
-            st = Fs_Messaging | Fs_Write;
-            break;
-        case P_POP:
-            ok = pop_start(m);
-            st = Fs_Messaging | Fs_Read;
-            break;
-        default:
-            ok = (m->fd = tcp_connect(m->host, m->port)) >= 0 &&
-                 (m->proto != P_HTTPS || tls_start(m));
-            if (ok && m->proto == P_FINGER) {
-                const char *u = m->path[0] == '/' ? m->path + 1 : m->path;
-                ok = sendstr(m, u) && sendstr(m, "\r\n");
-                m->sent = 1;
-                m->remain = -1;
-            }
+    if (m->proto == P_HTTPS) {
+        tls_prepare(m->noverify ? 0 : 1);
     }
+    /* with threads, the connection and the exchange that opens it are a
+     * helper's; the thread waits (name is kept in res meanwhile) */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_call(msg_start, open_done, m, m, t)) {
+        *res = name;
+        rt_io_park(res);
+        return S_Block;
+    }
+    int ok = msg_start(m);
+    msg_seterr(m);
     if (!ok) {
         msg_free(m);
         return S_Fail;
     }
-    File *f = rt_file_new(NULL, name, st);
+    File *f = rt_file_new(NULL, name, m->st);
     f->aux = m;
     *res = mkptr(D_File, f);
     return S_Ret;
+}
+
+/* finish the exchange and free m (a helper may run this): S_Ret or S_Fail;
+ * the system error is left in m->err for the caller... which has freed m,
+ * so it is returned through arg's err */
+typedef struct {
+    Msg *m;
+    int err;
+} CloseArg;
+
+static int msg_finish(Msg *m);
+
+static int
+close_call(void *arg)
+{
+    CloseArg *a = arg;
+    int r = msg_finish(a->m);
+    a->err = a->m->err;
+    msg_free(a->m);
+    return r;
+}
+
+static void
+close_done(void *t, void *arg, int r)
+{
+    CloseArg *a = arg;
+    if (a->err) {
+        rt_set_syserr(a->err);
+    }
+    free(a);
+    if (r == S_Ret) {
+        rt_io_finish_val(t, rt_io_dest(t)); /* the file (close's result) */
+    } else {
+        rt_io_finish_int(t, 0, 0, 0);
+    }
 }
 
 int
 rt_msg_close(File *f, Desc *res)
 {
     Msg *m = f->aux;
-    int r = S_Ret;
+    int r;
     if (!m) {
         return S_Ret;
     }
+    rt_io_quiesce((FILE *)m);
+    f->aux = NULL;
+    if (m->proto == P_SMTP || m->proto == P_POP) { /* (others: nothing to exchange) */
+        void *t = rt_io_waiter();
+        CloseArg *a;
+        if (t && (a = calloc(1, sizeof *a))) {
+            a->m = m;
+            if (rt_io_submit_call(close_call, close_done, a, m, t)) {
+                *res = mkptr(D_File, f);
+                rt_io_park(res);
+                return S_Block;
+            }
+            free(a);
+        }
+    }
+    r = msg_finish(m);
+    msg_seterr(m);
+    msg_free(m);
+    *res = nulldesc;
+    return r;
+}
+
+static int
+msg_finish(Msg *m)
+{
+    int r = S_Ret;
     if (m->proto == P_SMTP) {
         if (!sendstr(m, m->bol ? ".\r\n" : "\r\n.\r\n") || reply(m) != 250) {
             r = S_Fail;
@@ -786,9 +916,6 @@ rt_msg_close(File *f, Desc *res)
             r = S_Fail;
         }
     }
-    msg_free(m);
-    f->aux = NULL;
-    *res = nulldesc;
     return r;
 }
 
@@ -796,11 +923,11 @@ rt_msg_close(File *f, Desc *res)
  * Reading and writing.
  */
 
-/* a line (line set) or up to n bytes, into out; 0 at end of file */
-int
-rt_msg_read(File *f, word n, int line, Desc *out)
+/* a line (line set) or up to n bytes, malloc'd into *bufp and *lenp; 0 at
+ * end of file.  A helper may run this */
+static int
+msg_read_c(Msg *m, word n, int line, char **bufp, size_t *lenp)
 {
-    Msg *m = getmsg(f);
     if (m->proto == P_POP) {
         /* POP: whole messages, skipping deleted ones */
         while (m->next <= m->npop && m->popdel[m->next - 1]) {
@@ -813,7 +940,11 @@ rt_msg_read(File *f, word n, int line, Desc *out)
         if (!s) {
             return 0;
         }
-        *out = rt_strdup(s, (word)strlen(s));
+        *lenp = strlen(s);
+        if (!(*bufp = malloc(*lenp + 1))) {
+            return 0;
+        }
+        memcpy(*bufp, s, *lenp + 1); /* (pop_get's copy stays m's) */
         return 1;
     }
     if (m->proto == P_SMTP) {
@@ -868,8 +999,69 @@ rt_msg_read(File *f, word n, int line, Desc *out)
             return 0;
         }
     }
-    *out = rt_strdup(buf ? buf : "", (word)len);
+    *bufp = buf;
+    *lenp = len;
+    return 1;
+}
+
+int
+rt_msg_read(File *f, word n, int line, Desc *out)
+{
+    Msg *m = getmsg(f);
+    char *buf = NULL;
+    size_t len = 0;
+    int r = msg_read_c(m, n, line, &buf, &len);
+    msg_seterr(m);
+    if (r) {
+        *out = rt_strdup(buf ? buf : "", (word)len);
+    }
     free(buf);
+    return r;
+}
+
+/* read() and reads() of a messaging file with threads: a helper reads
+ * (jobs on one file run one at a time), the thread waits; 1 if handed off */
+typedef struct {
+    Msg *m;
+    word n;
+    int line;
+    char *buf;
+    size_t len;
+} ReadArg;
+
+static int
+read_call(void *arg)
+{
+    ReadArg *a = arg;
+    return msg_read_c(a->m, a->n, a->line, &a->buf, &a->len);
+}
+
+static void
+read_done(void *t, void *arg, int r)
+{
+    ReadArg *a = arg;
+    msg_seterr(a->m);
+    rt_io_finish(t, r, a->buf ? a->buf : "", (word)a->len, 0);
+    free(a->buf);
+    free(a);
+}
+
+int
+rt_msg_handoff(File *f, word n, int line, Desc *res)
+{
+    void *t = rt_io_waiter();
+    ReadArg *a;
+    if (!t || !(f->status & Fs_Messaging) || !f->aux || !(a = calloc(1, sizeof *a))) {
+        return 0;
+    }
+    a->m = f->aux;
+    a->n = n;
+    a->line = line;
+    if (!rt_io_submit_call(read_call, read_done, a, a->m, t)) {
+        free(a);
+        return 0;
+    }
+    rt_io_park(res);
     return 1;
 }
 

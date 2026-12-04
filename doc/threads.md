@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stages 1 to 5 are implemented (`runtime/rt_helper.c`, the `W_Io`
+Status: stages 1 to 6 are implemented (`runtime/rt_helper.c`, the `W_Io`
 wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8, 10, 11, 13 and 14 say what they settled.
+`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 to 15 say what they settled.
 
 ## 1. Why
 
@@ -116,7 +116,7 @@ after stage 1 (section 9).
    sets the same flags; `THREADS=no` keeps the signal.
 4. **Processes** (done, section 13): waiting for a child (`wait`, `system()`, closing a pipe).
 5. **Network set-up** (done, section 14): connecting, accepting, host-name lookup.
-6. **Messaging and SQL**: the exchanges of messaging files and ODBC
+6. **Messaging and SQL** (done, section 15): the exchanges of messaging files and ODBC
    queries.
 7. **Writing** to pipes and sockets that can fill up.
 8. **`!f`**: the file generator, which compiled code runs inline and so
@@ -286,3 +286,31 @@ suspended on the native stack; the thread waits and the others run.
 As in Unicon, an accept has no time-out.  `tests/threadnet.icn` connects a
 program to itself across threads, which would hang if an accept stopped
 every thread.
+
+## 15. Stage 6 as implemented
+
+Stage 6 adds a general job (`rt_io_submit_call`): a plain C function runs
+on a pool thread, then a finishing function runs on the main thread and
+wakes the waiting thread.  Jobs carry a key, the messaging connection or
+the database: jobs with the same key run one at a time, in order, and
+`rt_io_quiesce(key)` waits for them before the main thread touches the
+connection itself.
+
+* **Messaging** (`rt_msg.c`): opening (the connection, TLS, and the
+  SMTP or POP exchange that starts it), `read`, `reads` and `close` (the
+  SMTP and POP exchanges that end it) run on a helper.  The network code
+  no longer touches the runtime's globals: errors are kept in the
+  connection (`m->err`) and reported on the main thread, the TLS library
+  and contexts are made on the main thread before a helper connects, and
+  `getpwuid_r` replaces `getpwuid`.
+* **SQL** (`rt_odbc.c`): opening (the connection), `sql()` (the
+  statement), `fetch()` (the fetch; the row's record is made on the
+  main thread) and `close` (the disconnection) run on a helper.
+
+Still direct, and so still waiting with every thread: a header subscript
+(`m["Status-Code"]`), `key(m)` and `pop(m)` (the first of these on an
+HTTP file sends the request; on a POP file they fetch a message), writes
+to messaging files (stage 7), and the catalog functions (`dbtables`,
+`dbcolumns`, `dbkeys`, `dbdriver`, `dbproduct`, `dblimits`).
+`tests/messaging/threadmsg.icn` and `tests/odbc/threadsql.icn` check the
+helpers (a slow HTTP reply; a slow SQLite query).

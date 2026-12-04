@@ -2018,8 +2018,6 @@ rt_udp_receive(Desc *res, File *f, word timeout)
 void
 rt_sock_finish(void *t, int ok, int fd, int status, int err)
 {
-    extern Desc *rt_io_dest(void *t);
-    extern void rt_io_finish_val(void *t, Desc *d);
     Desc *d = rt_io_dest(t); /* the name, kept there by rt_sock_open */
     if (!ok) {
         rt_io_finish_int(t, 0, 0, err);
@@ -2089,8 +2087,6 @@ hostent(const char *canon, const char *name, const char *ips, size_t len)
 void
 rt_gethost_finish(void *t, int ok, const char *canon, const char *name, const char *ips, size_t len, int err)
 {
-    extern Desc *rt_io_dest(void *t);
-    extern void rt_io_finish_val(void *t, Desc *d);
     Desc *d = rt_io_dest(t);
     (void)err;
     if (!ok) {

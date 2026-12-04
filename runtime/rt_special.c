@@ -60,7 +60,7 @@ extern int rt_msg_read(File *f, word n, int line, Desc *out);
 extern void rt_msg_write(File *f, const char *s, word n);
 extern int rt_msg_close(File *f, Desc *res);
 extern int rt_odbc_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res);
-extern int rt_odbc_close(File *f);
+extern int rt_odbc_close(File *f, Desc *res);
 
 int
 rt_special_open(Desc name, const char *mode, int nargs, Desc *argv, Desc *res)
@@ -152,7 +152,7 @@ rt_special_close(File *f, Desc *res)
     } else if (f->status & Fs_Messaging) {
         r = rt_msg_close(f, res);
     } else if (f->status & Fs_ODBC) {
-        r = rt_odbc_close(f);
+        r = rt_odbc_close(f, res);
     }
     f->status = 0;
     return r;

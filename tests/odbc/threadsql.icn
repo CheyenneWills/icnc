@@ -1,0 +1,47 @@
+# -U
+# threadsql.icn -- SQL in a thread (connecting, a slow statement, fetching,
+# closing) does not stop the other threads (tests/odbc.sh)
+global result
+procedure slowquery()
+    local db, r
+    db := open("testdb", "o", "scott", "tiger") | stop("no connection")
+    sql(db, "with recursive c(x) as (select 1 union all select x + 1 from c where x < 3000000) select count(*) as n from c")
+    r := fetch(db)
+    result := "count " || r.n || ", then " || (image(fetch(db)) | "no more rows") ||
+              ", close " || type(close(db))
+end
+procedure rows()
+    local db, r, s
+    db := open("testdb", "o", "scott", "tiger") | stop("no connection")
+    sql(db, "create table t (k integer)")
+    every sql(db, "insert into t values (" || (1 to 3) || ")")
+    sql(db, "select k from t order by k desc")
+    s := ""
+    while r := fetch(db) do s ||:= r.k || " "
+    result := s || "and " || (image(sql(db, "select from nowhere")) | "bad sql fails")
+    close(db)
+end
+procedure main()
+    local w0, n, alone, f, t
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+    every f := slowquery | rows do {
+        result := &null
+        t := spawn(create f())
+        n := 0
+        w0 := msnow()
+        until \result do { n +:= 1; every 1 to 200 }
+        wait(t)
+        write(image(f), ": ", result)
+        if f === slowquery then
+            write("kept computing during the query: ", if n / real(msnow() - w0) > alone / 4 then "yes" else "no")
+    }
+    write("open of a missing database: ", image(open("nosuchdsn", "o")) | "fails")
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

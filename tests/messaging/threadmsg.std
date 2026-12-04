@@ -1,0 +1,5 @@
+procedure slow: slow reply
+kept computing during the slow reply: yes
+procedure mail: file(mailto:someone@example.com)
+procedure popper: 2 messages, first: From: a
+procedure refused: open fails

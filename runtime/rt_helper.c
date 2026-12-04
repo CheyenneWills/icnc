@@ -48,7 +48,6 @@
 volatile int rt_io_ready; /* finished jobs are waiting (read at safe points) */
 
 /* the waiting thread's read is finished (rt_thread.ticn) */
-void rt_io_finish(void *thread, int ok, const char *buf, word len, int err);
 void rt_io_finish_open(void *thread, File *f, int ok, int st);
 extern volatile int rt_gc_pending;
 extern word k_errno;
@@ -372,26 +371,29 @@ rt_stream_close(File *f)
 
 typedef struct Job {
     struct Job *next;
-    int op;       /* IO_LINE, IO_READS */
-    FILE *fp;     /* the file */
-    int fd;       /* its descriptor (a stream's, or a socket's) */
-    int stream;   /* read through q by the poll helper */
-    IoBuf *q;     /* the stream's buffer */
+    int op;                            /* IO_LINE, IO_READS */
+    FILE *fp;                          /* the file */
+    int fd;                            /* its descriptor (a stream's, or a socket's) */
+    int stream;                        /* read through q by the poll helper */
+    IoBuf *q;                          /* the stream's buffer */
     int sock, untrans;
-    size_t want;  /* reads(): at most this many bytes */
+    size_t want;                       /* reads(): at most this many bytes */
     void *thread;
-    File *file;   /* IO_PEEK: the file being opened */
-    word pid;     /* IO_WAITPID: the process, the options */
+    File *file;                        /* IO_PEEK: the file being opened */
+    word pid;                          /* IO_WAITPID: the process, the options */
     int opts;
-    char *cmd;    /* IO_SYSTEM: the command (a copy) */
-    char *buf;    /* the result: bytes, count, whether there was one */
+    char *cmd;                         /* IO_SYSTEM: the command (a copy) */
+    char *buf;                         /* the result: bytes, count, whether there was one */
     size_t len;
     int ok, err;
-    int isint;    /* ... or an integer (IO_SYSTEM, IO_PCLOSE) */
+    int isint;                         /* ... or an integer (IO_SYSTEM, IO_PCLOSE) */
     word ival;
-    int udp, fam; /* IO_CONNECT (cmd: the address), IO_GETHOST (cmd: the name) */
+    int udp, fam;                      /* IO_CONNECT (cmd: the address), IO_GETHOST (cmd: the name) */
     word timeout;
-    char *canon;  /* IO_GETHOST: the canonical name (buf: the addresses) */
+    char *canon;                       /* IO_GETHOST: the canonical name (buf: the addresses) */
+    int (*fn)(void *);                 /* IO_CALL: fn(arg) on a helper, */
+    void (*done)(void *, void *, int); /* then done(thread, arg, its result) */
+    void *arg;
 } Job;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -480,6 +482,10 @@ static void
 perform(Job *j)
 {
     errno = 0;
+    if (j->op == IO_CALL) {
+        j->ival = j->fn(j->arg);
+        return;
+    }
     if (j->op == IO_CONNECT) {
         int fd = rt_sock_connect(j->cmd, j->udp, j->fam, j->timeout);
         j->err = errno;
@@ -941,6 +947,36 @@ rt_io_submit_net(int op, int fd, void *key, const char *spec, int udp, int fam, 
     return 1;
 }
 
+/* run fn(arg) on a helper for thread, then done(thread, arg, fn's result)
+ * on the main thread; jobs with the same key run one at a time, and
+ * rt_io_quiesce(key) waits for them.  fn must not touch the runtime's
+ * values or globals; 1 if handed off */
+int
+rt_io_submit_call(int (*fn)(void *), void (*done)(void *, void *, int), void *arg, void *key, void *thread)
+{
+    Job *j;
+    if (!start() || !(j = calloc(1, sizeof(Job)))) {
+        return 0;
+    }
+    j->op = IO_CALL;
+    j->fn = fn;
+    j->done = done;
+    j->arg = arg;
+    j->fp = key;
+    j->thread = thread;
+    pthread_mutex_lock(&mu);
+    npending++;
+    if (todo_tail) {
+        todo_tail->next = j;
+    } else {
+        todo = j;
+    }
+    todo_tail = j;
+    pthread_cond_signal(&work);
+    pthread_mutex_unlock(&mu);
+    return 1;
+}
+
 /* the main thread: give every finished job's result to its thread */
 void
 rt_io_poll(void)
@@ -956,7 +992,9 @@ rt_io_poll(void)
         pthread_mutex_lock(&mu);
         npending--;
         pthread_mutex_unlock(&mu);
-        if (j->op == IO_ACCEPT || j->op == IO_CONNECT) {
+        if (j->op == IO_CALL) {
+            j->done(j->thread, j->arg, (int)j->ival);
+        } else if (j->op == IO_ACCEPT || j->op == IO_CONNECT) {
             rt_sock_finish(j->thread, j->ok, (int)j->ival,
                            j->udp ? Fs_Write | Fs_Udp : Fs_Read | Fs_Write, j->err);
         } else if (j->op == IO_GETHOST) {
@@ -1090,6 +1128,13 @@ int
 rt_io_submit_net(int op, int fd, void *key, const char *spec, int udp, int fam, word timeout, void *thread)
 {
     (void)op, (void)fd, (void)key, (void)spec, (void)udp, (void)fam, (void)timeout, (void)thread;
+    return 0;
+}
+
+int
+rt_io_submit_call(int (*fn)(void *), void (*done)(void *, void *, int), void *arg, void *key, void *thread)
+{
+    (void)fn, (void)done, (void)arg, (void)key, (void)thread;
     return 0;
 }
 
