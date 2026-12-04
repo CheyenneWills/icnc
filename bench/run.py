@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Benchmark icnc (stackless, LLVM) against iconx (the Unicon interpreter),
-iconc (the Unicon optimizing compiler, Icon -> C) and gcon (an independent
+Benchmark icnc (stackless, LLVM) against icon (Arizona Icon 9.5's
+interpreter, $ICON_HOME), iconx (the Unicon interpreter), iconc (the
+Unicon optimizing compiler, Icon -> C) and gcon (an independent
 Icon 9.5 implementation: a translator and a VM in Go and C; $GCON, or a
 checkout beside icnc's built with its own build.sh).
 
@@ -18,7 +19,8 @@ Every run is a separate process group; on a timeout the whole group is
 killed, so nothing is left running.
 
 gcon implements Icon 9.5, not Unicon: where its output differs from the
-Unicon interpreter's it is still timed, and marked.  jcon (Icon on the Java
+Unicon interpreter's it is still timed, and marked; so does Arizona Icon,
+which runs only the programs in Icon syntax.  jcon (Icon on the Java
 virtual machine; $JCON or ../jcon) likewise, and runs only the programs in
 Icon syntax.
 
@@ -89,7 +91,10 @@ JCON = os.environ.get("JCON") or os.path.join(ROOT, "..", "jcon", "bin", "jcont"
 
 # "base": icnc from another checkout (ICNC_BASE=/path/to/tree), for A/B runs
 BASE = os.environ.get("ICNC_BASE")
-ALL_IMPLS = ["iconx", "iconc"] + (["gcon"] if os.path.exists(GCON) else []) + \
+AZ_ICONT = os.path.join(ICON_HOME, "bin", "icont")
+# iconx first: its output is the reference the others are checked against
+ALL_IMPLS = ["iconx"] + (["icon"] if os.path.exists(AZ_ICONT) else []) + ["iconc"] + \
+            (["gcon"] if os.path.exists(GCON) else []) + \
             (["jcon"] if os.path.exists(JCON) else []) + \
             (["base"] if BASE else []) + ["icnc"]
 IMPLS = ALL_IMPLS
@@ -131,6 +136,15 @@ def setup():
     # local libraries the benchmarks link, translated once for iconx
     execute(["unicon", "-c", "-s", "pool.icn", "shuffle.icn"], 300)
     execute(["icont", "-c", "-s", "post.icn", "options.icn"], 300)
+    # ... and for Arizona Icon, in a directory of their own (its .u1/.u2
+    # beside Unicon's .u would be linked by Unicon's icont too, which
+    # refuses their ucode version); IPATH finds them (build)
+    if os.path.exists(AZ_ICONT):
+        az = os.path.join(WORK, "az")
+        os.makedirs(az, exist_ok=True)
+        for f in ("post.icn", "options.icn"):
+            shutil.copy(os.path.join(WORK, f), az)
+        execute(["sh", "-c", 'cd az && "$0" -c -s post.icn options.icn', AZ_ICONT], 300)
     # ipxref's standard input: a cross-referencing workload of 300 copies
     with open(os.path.join(AZBENCH, "ipxref.icn"), "rb") as fh:
         src = fh.read()
@@ -150,12 +164,32 @@ def build(name, uni, impl):
     exe = "%s.%s" % (name, impl)
     if os.path.exists(os.path.join(WORK, exe)):
         os.remove(os.path.join(WORK, exe))
-    if impl == "iconx":
+    if impl == "icon":
+        if uni:
+            return None, 0.0, "Unicon syntax"
+        cmd = [AZ_ICONT, "-s", "-o", exe, src]
+    elif impl == "iconx":
         cmd = ["unicon" if uni else "icont", "-s", "-o", exe, src]
     elif impl == "iconc":
         cmd = ["unicon", "-C", "-s", "-o", exe, src] if uni else [ICONC_WRAP, "-s", "-o", exe, src]
     elif impl == "gcon":
-        cmd = [GCON, "build", "-nographics", "-o", exe, src]
+        # gcon reads only .gcn files (its dialect of Icon 9.5, which an
+        # Icon 9.5 program almost always is): the program and the files it
+        # links, under that name; $include'd files keep theirs
+        for f in os.listdir(WORK):
+            if f.endswith(".icn"):
+                shutil.copy(os.path.join(WORK, f), os.path.join(WORK, f[:-4] + ".gcn"))
+        # gcon's library is its own, not the IPL: the IPL procedures the
+        # programs link (printf, sort ...) come from Arizona Icon's, also
+        # as .gcn (IPATH: below)
+        ipl = os.path.join(WORK, "gcn-ipl")
+        procs = os.path.join(ICON_HOME, "ipl", "procs")
+        if not os.path.isdir(ipl) and os.path.isdir(procs):
+            os.makedirs(ipl)
+            for f in os.listdir(procs):
+                if f.endswith(".icn"):
+                    shutil.copy(os.path.join(procs, f), os.path.join(ipl, f[:-4] + ".gcn"))
+        cmd = [GCON, "build", "-nographics", "-o", exe, src[:-4] + ".gcn"]
     elif impl == "jcon":
         if uni:
             return None, 0.0, "Unicon syntax"
@@ -164,7 +198,13 @@ def build(name, uni, impl):
         cmd = [os.path.join(BASE, "bin", "icnc"), "-unicon"] + (["-U"] if uni else []) + ["-o", exe, src]
     else:
         cmd = [ICNC, "-unicon"] + (["-U"] if uni else []) + ["-o", exe, src]
-    env = dict(os.environ, ICNC_HOME=BASE if impl == "base" else ROOT, ICONC=ICONC_WRAP)
+    # icnc translates with Unicon's icont, as the reference does: with an
+    # Arizona Icon configured too, icnc's default icont is Arizona's, whose
+    # ucode sees only Icon 9.5's built-ins (stat, for one, is Unicon's)
+    env = dict(os.environ, ICNC_HOME=BASE if impl == "base" else ROOT, ICONC=ICONC_WRAP,
+               ICNC_ICONT=os.path.join(UNICON_HOME, "bin", "icont"),
+               IPATH=os.path.join(WORK, "az") if impl == "icon" else
+                     os.path.join(WORK, "gcn-ipl") if impl == "gcon" else os.environ.get("IPATH", ""))
     t = time.time()
     try:
         out, err, rc = execute(cmd, 900, env=env)
@@ -252,7 +292,7 @@ def main():
             if impl == "iconx":
                 ref = out
             elif check and ref is not None and out != ref:
-                if impl != "gcon":
+                if impl not in ("gcon", "icon"):
                     results[(name, impl)] = ("wrong output", None)
                     log("ran   %-20s %-6s wrong output" % (name, impl))
                     continue
@@ -313,7 +353,7 @@ def report(benches, results, builds, args, only):
                   (o, statistics.geometric_mean(ratios[o]), len(ratios[o])))
     print("\n\\* output not compared: the program prints random results (Unicon seeds "
           "&random randomly at startup)  ")
-    print("† output differs from the Unicon interpreter's (gcon implements Icon 9.5)")
+    print("† output differs from the Unicon interpreter's (gcon and Arizona Icon implement Icon 9.5)")
     print("\nBuild times (s):\n")
     print("| benchmark | " + " | ".join(IMPLS) + " |")
     print("|---|" + "---:|" * len(IMPLS))
