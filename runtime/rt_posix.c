@@ -1979,11 +1979,89 @@ rt_udp_send(Desc *res, int nargs, Desc *argv)
     return S_Ret;
 }
 
+/* receive() on a helper (doc/threads.md stage 7): wait for a datagram
+ * (up to timeout ms, if >= 0) and take it; a helper may run this */
+typedef struct {
+    int fd, err;
+    word timeout;
+    char *buf;
+    ssize_t n;
+    char addr[NI_MAXHOST + NI_MAXSERV + 2];
+} RecvArg;
+
+static int
+recv_call(void *arg)
+{
+    RecvArg *a = arg;
+    struct pollfd p = {a->fd, POLLIN, 0};
+    struct sockaddr_storage sa;
+    socklen_t sl = sizeof sa;
+    char host[NI_MAXHOST], serv[NI_MAXSERV];
+    int r;
+    while ((r = poll(&p, 1, a->timeout >= 0 ? (int)a->timeout : -1)) < 0 && errno == EINTR) {
+    }
+    if (r <= 0) {
+        return 0;
+    }
+    if (!(a->buf = malloc(65536))) {
+        return 0;
+    }
+    a->n = recvfrom(a->fd, a->buf, 65536, 0, (struct sockaddr *)&sa, &sl);
+    if (a->n < 0) {
+        a->err = errno;
+        return 0;
+    }
+    if (getnameinfo((struct sockaddr *)&sa, sl, host, sizeof host, serv, sizeof serv,
+                    NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+        strcpy(host, "?"), strcpy(serv, "0");
+    }
+    snprintf(a->addr, sizeof a->addr, "%s:%s", host, serv);
+    return 1;
+}
+
+static void
+recv_done(void *t, void *arg, int ok)
+{
+    RecvArg *a = arg;
+    if (!ok) {
+        if (a->err) {
+            rt_set_syserr(a->err);
+        }
+        free(a->buf);
+        free(a);
+        rt_io_finish_int(t, 0, 0, 0);
+        return;
+    }
+    Desc *d = rt_io_dest(t);
+    Record *r = rt_mkrec(&msg_rt);
+    *d = mkptr(D_Record, r);
+    r->fields[0] = rt_cstr(a->addr);
+    r->fields[1] = rt_strdup(a->buf, (word)a->n);
+    free(a->buf);
+    free(a);
+    rt_io_finish_val(t, d);
+}
+
 /* receive(f): the next datagram on a UDP socket, as a posix_message */
 int
 rt_udp_receive(Desc *res, File *f, word timeout)
 {
     int fd = f->fd;
+    /* with threads, when no datagram is waiting, a helper waits for one */
+    void *t = rt_io_waiter();
+    if (t && timeout != 0) {
+        struct pollfd p = {fd, POLLIN, 0};
+        RecvArg *a;
+        if (poll(&p, 1, 0) == 0 && (a = calloc(1, sizeof *a))) {
+            a->fd = fd;
+            a->timeout = timeout;
+            if (rt_io_submit_call(recv_call, recv_done, a, f->fp, t)) {
+                rt_io_park(res);
+                return S_Block;
+            }
+            free(a);
+        }
+    }
     if (timeout >= 0) {
         fd_set rs;
         FD_ZERO(&rs);

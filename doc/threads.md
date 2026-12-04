@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stages 1 to 6 are implemented (`runtime/rt_helper.c`, the `W_Io`
+Status: stages 1 to 7 are implemented (`runtime/rt_helper.c`, the `W_Io`
 wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 to 15 say what they settled.
+`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 to 16 say what they settled.
 
 ## 1. Why
 
@@ -118,7 +118,7 @@ after stage 1 (section 9).
 5. **Network set-up** (done, section 14): connecting, accepting, host-name lookup.
 6. **Messaging and SQL** (done, section 15): the exchanges of messaging files and ODBC
    queries.
-7. **Writing** to pipes and sockets that can fill up.
+7. **Writing** to pipes and sockets that can fill up (done, section 16).
 8. **`!f`**: the file generator, which compiled code runs inline and so
    cannot park a thread today: compiled code's handling of operators and
    generator resumption learns that a thread waits.  (Everything stays on
@@ -314,3 +314,32 @@ to messaging files (stage 7), and the catalog functions (`dbtables`,
 `dbcolumns`, `dbkeys`, `dbdriver`, `dbproduct`, `dblimits`).
 `tests/messaging/threadmsg.icn` and `tests/odbc/threadsql.icn` check the
 helpers (a slow HTTP reply; a slow SQLite query).
+
+## 16. Stage 7 as implemented
+
+`write()` and `writes()` to a pipe or a stream socket, and `flush()` of
+a pipe, go to a helper when the file cannot take data now (a `poll` for
+`POLLOUT` with no wait) or when a write to it is already pending; every
+other write stays on the main thread, so a program that writes to a
+reader keeping up pays nothing.  The arguments are converted to strings
+on the main thread and gathered into one buffer; the helper only writes
+the bytes (`fwrite` to a pipe's stdio stream, `write` to a socket).  The
+jobs are keyed by the file, so they run in order behind a pending write,
+and the write's result (the last argument, as `do_write` gives it) is
+put in the thread's result before it waits.  A `write()` that names
+several files is written directly.
+
+A pipe that polls writable has room for `PIPE_BUF` bytes, which a pipe's
+stdio buffer does not exceed on the systems icnc is built on, so a direct
+write that follows a successful poll does not wait.  A write error found
+by a helper makes the write fail with `&errno` set, where the direct
+path's socket write is error 214.
+
+`receive()` on a UDP socket with nothing waiting is a helper's too: it
+waits for the datagram (up to the time-out, if one is given) and takes
+it, and the record is made on the main thread.
+
+`tests/threadwrite.icn` (a pipe whose reader starts a second late; 20000
+lines in order through a slow pipe; a socket whose reader is another
+thread that waits a second, which would hang if the write stopped every
+thread) and the UDP case in `tests/threadnet.icn` check it against Unicon.

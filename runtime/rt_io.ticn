@@ -23,6 +23,8 @@ $define D_File       16rB000000000000005
 $define EINTR        4
 
 external rt_msg_handoff(*File, word, int32, *Desc) : int32   # messaging reads on a helper (rt_msg.c)
+external rt_write_handoff(*Desc, int32, *Desc, *File, word) : int32   # writes on a helper (rt_helper.c)
+external rt_flush_handoff(*File, *Desc) : int32
 external rt_set_syserr(int32)                 # &errno and Unicon's &errortext (rt_func.c)
 external rt_errtext_num(int32)
 external rt_cmd_found(*byte) : int32      # open() of a pipe, Unicon (rt_posix.c, rt_helper.c)
@@ -136,6 +138,9 @@ end
 
 procedure .do_write(res:*Desc, nargs:int32, argv:*Desc, f0:*File, nl:word) : int32
     local sp:*File, i:word, a:*Desc, f:*File, s:Desc, fp:*byte
+    # with threads, a pipe or socket that cannot take the output now is
+    # written by a helper (rt_helper.c)
+    if rt_write_handoff(res, nargs, argv, f0, nl) ~= 0 then return S_Block
     # to &output or &errout (a loaded program may have its own)
     fp := f0.fp
     if iand(f0.status, SPECIAL_OUT) ~= 0 then sp := f0 else sp := &null
@@ -418,7 +423,10 @@ function .flush
     local f:*File
     f := getfile(arg(nargs, argv, 0))
     if iand(f.status, Fs_Window) ~= 0 then rt_window_flush(f)
-    else if \f.fp & iand(f.status, Fs_Dir + Fs_Socket) = 0 then fflush(f.fp)
+    else if \f.fp & iand(f.status, Fs_Dir + Fs_Socket) = 0 then {
+        if rt_flush_handoff(f, res) ~= 0 then return S_Block      # (rt_helper.c)
+        fflush(f.fp)
+    }
     res[0] := argv[0]
     return S_Ret
 end

@@ -977,6 +977,207 @@ rt_io_submit_call(int (*fn)(void *), void (*done)(void *, void *, int), void *ar
     return 1;
 }
 
+/* ---------------------------------------------------------------------
+ * Writing (doc/threads.md stage 7).  A write() or writes() to a pipe or a
+ * socket that cannot take data now, or that has a write pending, goes to
+ * a helper; the thread waits, the others run.  Every other write stays
+ * on the main thread.  The arguments are converted here; the helper only
+ * writes the bytes.
+ */
+static int pending_on(FILE *fp);
+
+typedef struct {
+    FILE *fp;
+    int fd, sock, flush, err;
+    char *buf;
+    size_t len;
+} WriteArg;
+
+static int
+write_call(void *arg)
+{
+    WriteArg *a = arg;
+    int ok = 1;
+    if (a->sock) {
+        size_t off = 0;
+        while (off < a->len) {
+            ssize_t w = write(a->fd, a->buf + off, a->len - off);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                a->err = errno;
+                ok = 0;
+                break;
+            }
+            off += (size_t)w;
+        }
+        return ok;
+    }
+    if (a->len > 0 && fwrite(a->buf, 1, a->len, a->fp) != a->len) {
+        a->err = errno;
+        ok = 0;
+    }
+    if (a->flush && fflush(a->fp) != 0) {
+        a->err = errno;
+        ok = 0;
+    }
+    return ok;
+}
+
+static void
+write_done(void *t, void *arg, int ok)
+{
+    WriteArg *a = arg;
+    int err = a->err;
+    free(a->buf);
+    free(a);
+    if (ok) {
+        rt_io_finish_val(t, rt_io_dest(t)); /* the result, put there before */
+    } else {
+        rt_io_finish_int(t, 0, 0, err);
+    }
+}
+
+/* is f a pipe or a (stream) socket that icnc writes itself? */
+static int
+out_stream(File *f)
+{
+    if (f->status & (Fs_Window | Fs_Messaging | Fs_Udp)) {
+        return 0;
+    }
+    if (f->status & Fs_Socket) {
+        return f->fd >= 0;
+    }
+    if (!f->fp) {
+        return 0;
+    }
+    classify(f);
+    return (f->status & Fs_IoStream) != 0;
+}
+
+/* can f take data now without waiting?  (A pipe that polls writable has
+ * room for PIPE_BUF bytes, which a stdio buffer of a pipe does not
+ * exceed on the systems icnc knows) */
+static int
+can_write_now(File *f)
+{
+    struct pollfd p;
+    p.fd = (f->status & Fs_Socket) ? f->fd : fileno(f->fp);
+    p.events = POLLOUT;
+    p.revents = 0;
+    return poll(&p, 1, 0) == 1 && (p.revents & POLLOUT);
+}
+
+static int
+must_wait(File *f)
+{
+    int pend;
+    pthread_mutex_lock(&mu);
+    pend = pending_on(f->fp);
+    pthread_mutex_unlock(&mu);
+    return pend || !can_write_now(f);
+}
+
+static int
+submit_write(File *f, char *buf, size_t len, int flush, void *t)
+{
+    WriteArg *a = calloc(1, sizeof *a);
+    if (!a) {
+        return 0;
+    }
+    a->fp = f->fp;
+    a->fd = f->fd;
+    a->sock = (f->status & Fs_Socket) != 0;
+    a->flush = flush;
+    a->buf = buf;
+    a->len = len;
+    if (!rt_io_submit_call(write_call, write_done, a, f->fp, t)) {
+        free(a);
+        return 0;
+    }
+    return 1;
+}
+
+/* write(), writes() (nl: write()'s newline) to f0 or to a file given as
+ * the first argument; 1 if handed to a helper (the thread waits; the
+ * result is in res) */
+int
+rt_write_handoff(Desc *res, int nargs, Desc *argv, File *f0, int nl)
+{
+    File *f = f0;
+    Desc result = nulldesc;
+    void *t;
+    int i = 0;
+    if (nargs > 0 && !Qual(argv[0]) && Type(argv[0]) == T_File) {
+        f = argv[0].v.p;
+        result = argv[0];
+        i = 1;
+    }
+    for (int k = i; k < nargs; k++) { /* several files: written directly */
+        if (!Qual(argv[k]) && Type(argv[k]) == T_File) {
+            return 0;
+        }
+    }
+    if (!f || !(f->status & Fs_Write) || !out_stream(f) || !(t = rt_io_waiter()) || !must_wait(f)) {
+        return 0;
+    }
+    size_t len = 0, cap = 256;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return 0;
+    }
+    for (; i < nargs; i++) {
+        Desc s;
+        if (IsNull(argv[i])) {
+            result = nulldesc;        /* as do_write (rt_io.ticn) */
+            continue;
+        }
+        if (!cnv_str(&argv[i], &s)) { /* the direct write gives the error */
+            free(buf);
+            return 0;
+        }
+        while (len + (size_t)StrLen(s) + 1 > cap) {
+            char *nb = realloc(buf, cap *= 2);
+            if (!nb) {
+                free(buf);
+                return 0;
+            }
+            buf = nb;
+        }
+        memcpy(buf + len, StrLoc(s), (size_t)StrLen(s));
+        len += (size_t)StrLen(s);
+        result = argv[i];
+    }
+    if (nl) {
+        buf[len++] = '\n';
+    }
+    if (!submit_write(f, buf, len, 0, t)) {
+        free(buf);
+        return 0;
+    }
+    *res = result;
+    rt_io_park(res);
+    return 1;
+}
+
+/* flush(f) of a pipe that cannot take the buffered data now */
+int
+rt_flush_handoff(File *f, Desc *res)
+{
+    void *t;
+    if ((f->status & Fs_Socket) || !out_stream(f) || !(f->status & Fs_Write) || !(t = rt_io_waiter()) ||
+        !must_wait(f)) {
+        return 0;
+    }
+    if (!submit_write(f, NULL, 0, 1, t)) {
+        return 0;
+    }
+    *res = mkptr(D_File, f);
+    rt_io_park(res);
+    return 1;
+}
+
 /* the main thread: give every finished job's result to its thread */
 void
 rt_io_poll(void)
@@ -1135,6 +1336,20 @@ int
 rt_io_submit_call(int (*fn)(void *), void (*done)(void *, void *, int), void *arg, void *key, void *thread)
 {
     (void)fn, (void)done, (void)arg, (void)key, (void)thread;
+    return 0;
+}
+
+int
+rt_write_handoff(Desc *res, int nargs, Desc *argv, File *f0, int nl)
+{
+    (void)res, (void)nargs, (void)argv, (void)f0, (void)nl;
+    return 0;
+}
+
+int
+rt_flush_handoff(File *f, Desc *res)
+{
+    (void)f, (void)res;
     return 0;
 }
 

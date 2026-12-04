@@ -465,6 +465,8 @@ void rt_io_quiesce(FILE *fp);
 Desc *rt_io_dest(void *thread);
 void rt_io_finish_val(void *thread, Desc *d);
 int rt_msg_handoff(File *f, word n, int line, Desc *res);
+int rt_write_handoff(Desc *res, int nargs, Desc *argv, File *f0, int nl);
+int rt_flush_handoff(File *f, Desc *res);
 void rt_gethost_finish(void *thread, int ok, const char *canon, const char *name, const char *ips, size_t len,
                        int err);
 int rt_errno(void);

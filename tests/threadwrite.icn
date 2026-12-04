@@ -1,0 +1,79 @@
+# threadwrite.icn -- writing to a pipe or a socket that cannot take the
+# output now does not stop the other threads; and nothing is lost or
+# reordered.  The socket's reader is another thread of this program: were
+# the write to stop every thread, the program could not finish
+global result, port
+procedure slowpipe()
+    local p, chunk
+    p := open("sleep 1; cat > /dev/null", "pw")
+    chunk := repl("x", 1023)
+    every 1 to 1024 do write(p, chunk)
+    result := close(p)
+end
+procedure ordered(name)
+    local p, i
+    p := open("sleep 0.3; cat > " || name, "pw")
+    every i := 1 to 20000 do write(p, right(i, 6), " ", repl("y", 40))
+    writes(p, "end")
+    flush(p)
+    result := close(p)
+end
+procedure sender()
+    local c, chunk
+    c := open("localhost:" || port, "n")
+    chunk := repl("z", 1023)
+    every 1 to 1024 do write(c, chunk)
+    close(c)
+    result := "sent"
+end
+procedure receiver()
+    local c, n, s
+    c := open(":" || port, "na")
+    delay(1000)
+    n := 0
+    while s := reads(c, 65536) do n +:= *s
+    close(c)
+    return n
+end
+procedure main()
+    local w0, n, alone, t, r, f, i, ok, name, rc
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+    # a pipe whose reader starts after a second
+    result := &null
+    t := spawn(create slowpipe())
+    n := 0
+    w0 := msnow()
+    until \result do { n +:= 1; every 1 to 200 }
+    wait(t)
+    write("slow pipe: close ", result, "; kept computing: ",
+          if n / real(msnow() - w0) > alone / 4 then "yes" else "no")
+    # order and completeness
+    name := "threadwrite.tmp"
+    result := &null
+    t := spawn(create ordered(name))
+    wait(t)
+    f := open(name) | stop("no output file")
+    ok := "yes"
+    every i := 1 to 20000 do
+        if not (read(f) == right(i, 6) || " " || repl("y", 40)) then { ok := "no at " || i; break }
+    if read(f) ~== "end" then ok := "no at the end"
+    close(f)
+    remove(name)
+    write("20000 lines through a slow pipe, in order: ", ok, "; close ", result)
+    # a socket whose reader (another thread) waits a second
+    port := 40000 + getpid() % 20000
+    rc := spawn(create receiver())
+    delay(200)
+    result := &null
+    t := spawn(create sender())
+    wait(t)
+    write("socket: ", result, ", received ", @rc | wait(rc))
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

@@ -17,11 +17,16 @@ procedure connector(port)
     result := read(c)
     close(c)
 end
+procedure udpwait(u)
+    local m
+    m := receive(u)                 # no time-out: waits for the datagram
+    result := m.msg
+end
 procedure lookup()
     result := gethost("localhost")
 end
 procedure main()
-    local port, a, n, w0, t, h
+    local port, a, n, w0, t, h, u
     port := 40000 + getpid() % 20000
     a := spawn(create acceptor(port))
     n := 0
@@ -39,6 +44,19 @@ procedure main()
     wait(t)
     write("gethost: ", image(result.name), " ", image(result.addresses))
     write("failed connect: ", image(open("localhost:1", "n")) | "fails")
+    # a thread waits in receive() while this one computes, then sends
+    u := open(":" || (port + 1), "nua") | stop("udp bind failed")
+    result := &null
+    t := spawn(create udpwait(u))
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    write("computed while a thread waited in receive(): ", if n > 0 & /result then "yes" else "no")
+    send("localhost:" || (port + 1), "datagram")
+    wait(t)
+    write("received: ", image(result))
+    write("receive with a time-out and nothing sent: ", image(receive(u, 200)) | "fails")
+    close(u)
 end
 procedure msnow()
     local t
