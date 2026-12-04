@@ -37,7 +37,8 @@ external strlen(*byte) : uword
 external snprintf(*byte, uword, *byte, ...) : int32
 external malloc(uword) : *byte
 external free(*byte)
-external __errno_location() : *int32
+external rt_errno() : int32             # errno, portably (rt_func.c)
+external rt_errno_clear()
 external mkint(*Desc, word)
 external mkreal(*Desc, double)
 external mkptr(*Desc, uword, *byte)
@@ -307,9 +308,9 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
         q +:= 1
     }
     if isnum ~= 0 then {
-        __errno_location()[0] := 0
+        rt_errno_clear()
         v := strtoull(p, &null, 10)
-        if __errno_location()[0] = 0 & unsigned_le(v, INT64_MAX) then {
+        if rt_errno() = 0 & unsigned_le(v, INT64_MAX) then {
             if neg ~= 0 then mkint(out, -v) else mkint(out, v)
             return 1
         }

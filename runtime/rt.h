@@ -470,6 +470,7 @@ int rt_flush_handoff(File *f, Desc *res);
 void rt_gethost_finish(void *thread, int ok, const char *canon, const char *name, const char *ips, size_t len,
                        int err);
 int rt_errno(void);
+void rt_errno_clear(void);
 void rt_set_syserr(int e);
 void rt_errtext_num(int n);
 int rt_io_submit(int op, File *f, word n, void *thread);

@@ -140,11 +140,18 @@ rt_errtext_num(int n)
     rt_errtext = n ? rt_errmsg(n) : "";
 }
 
-/* errno, for typed Icon (errno is a macro) */
+/* errno, for typed Icon (errno is a macro, which typed Icon cannot use
+ * portably) */
 int
 rt_errno(void)
 {
     return errno;
+}
+
+void
+rt_errno_clear(void)
+{
+    errno = 0;
 }
 
 /* the result of system() (op IO_SYSTEM) or of close() of a pipe
