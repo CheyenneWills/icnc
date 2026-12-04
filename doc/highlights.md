@@ -79,9 +79,9 @@ patterns such as `s ||:= a || b` that are quadratic elsewhere, is linear.
 ### Threads in two layers
 
 Unicon's threads are green threads, so every built-in operation is atomic
-without locks; blocking reads are handed to operating-system helper
-threads (`doc/threads.md`), so a thread waiting for input does not stop
-the others.
+without locks; blocking system calls (reads, writes, processes, the
+network, messaging, SQL) are handed to operating-system helper threads
+(`doc/threads.md`), so a thread that waits does not stop the others.
 
 ### Separately compiled programs, loaded natively
 

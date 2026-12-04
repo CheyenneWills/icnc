@@ -32,6 +32,7 @@ $define W_Recv  4           # a message on the queue wq
 $define W_Send  5           # room on the queue wq for wval
 $define W_Delay 6           # a deadline
 $define W_Io    7           # a read handed to a helper thread (rt_helper.c)
+$define W_IoGen 8           # ... for a generator (!f): woken with S_Susp
 
 $define QLIMIT 1024         # default inbox and outbox limits
 
@@ -231,6 +232,7 @@ end
 
 # t's wait is over: its pending operation has status sig and result v
 procedure .wake(t:*CoExpr, sig:word, v:*Desc)
+    if t.wkind = W_IoGen & sig = S_Ret then sig := S_Susp     # a generator's result
     if \v & \t.wdest then t.wdest[0] := v
     t.tcur.cur.sig := sig
     t.tstate := T_Run
@@ -324,6 +326,18 @@ procedure .rt_io_finish(t:*CoExpr, ok:int32, buf:*byte, len:word, err:int32)
         if err ~= 0 then rt_set_syserr(err)
         wake(t, S_Fail, &null)
     }
+end
+
+# the running thread's wait (rt_io_handoff) is a generator's (!f): it is
+# woken with S_Susp, not S_Ret
+procedure .rt_io_genwait()
+    curthread.wkind := W_IoGen
+end
+
+# a generator at a !x site returned S_Block (compiled code,
+# generator_tail): the thread waits, to continue at k with the status
+procedure .rt_genwait(f:*Frame, k:int32) : *Frame
+    return rt_block(f, k)
 end
 
 # the running thread blocks in f (to continue at k); the wait is already

@@ -14,6 +14,7 @@ $include "rt_types.ticn"
 $define INT_MIN -9223372036854775808
 $define BIG_POWER 5
 
+external rt_bang_handoff(*File, *Desc) : int32    # !f on a helper (rt_io.ticn)
 external pow(double, double) : double
 external big_powri(double, *Desc) : double
 external rt_refresh(*CoExpr) : *CoExpr
@@ -54,7 +55,15 @@ end
 
 # start a generator: its first result, and the site when it can resume
 procedure .gen_start(res:*Desc, site:*Desc, g:*Gen) : int32
-    if g.resume(res, g) = S_Susp then return gen_suspend(site, g)
+    local s:int32
+    s := g.resume(res, g)
+    if s = S_Susp then return gen_suspend(site, g)
+    if s = S_Block then {
+        # the thread waits for g's first result (!f, doc/threads.md stage
+        # 8): g is the site's, to resume when it is woken
+        gen_suspend(site, g)
+        return S_Block
+    }
     return S_Fail
 end
 
@@ -646,6 +655,9 @@ procedure .bang_rec_resume(res:*Desc, g:*Gen) : int32
 end
 
 procedure .bang_file_resume(res:*Desc, g:*Gen) : int32
+    # with threads, a line that may wait is a helper's: the thread waits
+    # (S_Block, which the callers of !x handle: doc/threads.md stage 8)
+    if rt_bang_handoff(g.d[0].v, res) ~= 0 then return S_Block
     if file_readline(g.d[0].v, res) ~= 0 then return S_Susp
     return S_Fail
 end

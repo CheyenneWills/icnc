@@ -97,7 +97,10 @@ when a program uses them: libX11 (graphics), libssl (HTTPS) and libodbc
 
 icnc needs an Icon translator to build and to run, and the tests compare it
 with a reference Icon and Unicon.  Say which ones in `config.mk` (copy
-`config.mk.example`), or on the `make` command line:
+`config.mk.example`), or on the `make` command line.  icnc reproduces the
+Unicon it is built against, an older release too: when the runtime is
+built, a probe run under that Unicon measures the behaviors that differ
+between its versions (`MAINTAINING.md`, section 4.3).
 
 | Variable | Meaning |
 |---|---|
@@ -105,7 +108,7 @@ with a reference Icon and Unicon.  Say which ones in `config.mk` (copy
 | `UNICON_HOME` | Unicon: likewise, with `bin/unicon`, `bin/icont` and `bin/iconx` |
 | `ICON_TESTS`, `UNICON_TESTS` | the test suites (`tests/general`), when they are not under the homes above |
 | `ICON_IPL` | Arizona Icon's library (`ipl`), likewise |
-| `THREADS` | helper threads for blocking reads (`doc/threads.md`): `yes`, `no` (every call made directly, as before) or `auto` (the default: `yes` if `pthread.h` is found) |
+| `THREADS` | helper threads for blocking system calls (`doc/threads.md`): `yes`, `no` (every call made directly) or `auto` (the default: `yes` if `pthread.h` is found) |
 | `ERRJUMP` | how `&error` converts an error to failure: `builtin` (LLVM's intrinsics, x86-64 only), `libc` (portable) or `auto` (the default: `builtin` on x86-64, `libc` elsewhere) |
 
 Unset, the tools on `PATH` are used.  The bootstrap uses `ICON_HOME`'s
@@ -242,10 +245,13 @@ error conversion, `display`, and the graphics facilities.  From Unicon:
 
 * **Threads are green threads**: they run concurrently but not in
   parallel (the runtime switches between them at safe points, and every
-  10ms of CPU time).  `read` and `reads` of pipes, sockets and terminals
-  are handed to helper threads, so a thread waiting for input does not
-  stop the others (`doc/threads.md`); other blocking system calls still
-  block every thread.
+  10ms of CPU time).  Blocking system calls are handed to helper threads,
+  so a thread that waits does not stop the others (`doc/threads.md`):
+  reads and writes of pipes, sockets and terminals (`!f` included),
+  waiting for processes, connecting, accepting and looking up hosts,
+  messaging files and SQL.  A few still block every thread: a messaging
+  file's header subscripts, `key` and `pop`, and the SQL catalog
+  functions.
 * **Deep recursion** never overflows a stack; it uses memory until the
   program runs out.
 * **Set and table iteration order** differs from Icon's (the language

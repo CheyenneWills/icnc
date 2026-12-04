@@ -1169,7 +1169,9 @@ procedure do_operator(op)
         sp := slotaddr(site)
         st := tmp()
         emit(st || " = call i32 @op_" || op || "(ptr " || rp || ", ptr " || sp || ptrs || ")")
-        generator_tail(st, cur_block, r, site)
+        # !x may wait (S_Block) when x is a file whose next line a helper
+        # reads (doc/threads.md stage 8)
+        generator_tail(st, cur_block, r, site, if op == "bang" then 1 else &null)
     }
     put(vstack, ent("slot", r))
 end
@@ -1788,10 +1790,18 @@ procedure fast_toby(opnds, r)
     return
 end
 
-procedure generator_tail(st, first_block, r, site)
-    local rb, stb, rid, rp, sp, st2, okb, pb, s
+procedure generator_tail(st, first_block, r, site, canwait)
+    local rb, stb, rid, rp, sp, st2, okb, pb, s, wb, kb, kid, nf, sgp, sg
     rb := newblock("gres")
     stb := newblock("gst")
+    if \canwait then {
+        # S_Block: the thread waits (rt_genwait gives the frame to run
+        # next); it continues at kb with the generator's status (S_Susp
+        # or S_Fail), which goes through the same switch
+        wb := newblock("gwait")
+        kb := newblock("gwoke")
+        kid := new_id(kb)
+    }
     br(stb)
     start_block(rb)
     rid := new_id(rb)
@@ -1804,10 +1814,22 @@ procedure generator_tail(st, first_block, r, site)
     pb := newblock("gpush")
     start_block(stb)
     s := tmp()
+    sg := tmp()
     emit(s || " = phi i32 [ " || st || ", %" || first_block || " ], [ " || st2 || ", %" ||
-         rb || " ]")
+         rb || " ]" || (if \canwait then ", [ " || sg || ", %" || kb || " ]" else ""))
     emit("switch i32 " || s || ", label %efail0 [ i32 0, label %" || okb || " i32 2, label %" ||
-         pb || " ]")
+         pb || (if \canwait then " i32 3, label %" || wb else "") || " ]")
+    if \canwait then {
+        start_block(wb)
+        nf := tmp()
+        emit(nf || " = call ptr @rt_genwait(ptr %f, i32 " || kid || ")")
+        tailcall(nf)
+        start_block(kb)
+        sgp := tmp()
+        emit(sgp || " = getelementptr inbounds i8, ptr %f, i64 " || FRAME_SIG_OFF)
+        emit(sg || " = load i32, ptr " || sgp || ", align 4")
+        br(stb)
+    }
     start_block(pb)
     emit("call void @rt_pushgen(ptr %f, i32 " || rid || ")")
     br(okb)
@@ -2811,6 +2833,7 @@ procedure runtime_decls()
        "declare ptr @rt_coact(ptr, ptr, ptr, ptr, i32)",
        "declare ptr @rt_safepoint(ptr, i32)",
        "declare ptr @rt_sndbk(ptr, ptr, ptr, ptr, i32)",
+       "declare ptr @rt_genwait(ptr, i32)",
        "declare ptr @rt_rcvbk(ptr, ptr, ptr, ptr, i32)",
        "declare ptr @rt_coret(ptr, ptr, i32)",
        "declare ptr @rt_cofail(ptr, i32)",

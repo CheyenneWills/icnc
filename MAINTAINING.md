@@ -310,7 +310,7 @@ ICNC_GCTHRESHOLD=3000`.
 | `&errortext` differs | error messages | 4.6 |
 | a crash or wrong value only under `ICNC_GCTHRESHOLD` | a value not visible to the collector in new runtime code | the GC rules at the top of `runtime/rt_gc.ticn` |
 | a wrong string only under `ICNC_STRCOMPACT=1` | a raw pointer into string bytes kept where compaction cannot move it | the rule in section 4.9 |
-| `threadio` fails, saying "no" | the runtime was built with `THREADS=no` (no helper threads) | expected there; `doc/threads.md` |
+| `threadio`, `threadmany`, `threadproc`, `threadnet`, `threadwrite`, `threadbang` (or `threadmsg`, `threadsql`) fail, saying "no" | the runtime was built with `THREADS=no` (no helper threads) | expected there; `doc/threads.md` |
 | `SKIP name (icont)` in `tests/suite.sh` | the test is in Unicon syntax; the runner translates the suite with `icont` | not a failure |
 
 To see a behavior, write a few lines that show it, run them under the

@@ -1,0 +1,53 @@
+# threadbang.icn -- !f over a pipe whose lines come slowly, in a thread,
+# does not stop the other threads (doc/threads.md stage 8); the lines and
+# the end of the generation are as without threads
+global result
+procedure slowlines()
+    local s
+    s := ""
+    every s ||:= !open("echo a; sleep 0.5; echo b; sleep 0.5; echo c", "p") || " "
+    result := s
+end
+procedure firsttwo()
+    local s, n, f
+    s := ""
+    n := 0
+    f := open("echo x; sleep 0.3; echo y; sleep 0.3; echo z", "p")
+    every s ||:= !f || " " do if (n +:= 1) = 2 then break
+    close(f)
+    result := s || "(stopped after " || n || ")"
+end
+procedure plainfile(name)
+    local n
+    n := 0
+    every !open(name) do n +:= 1
+    result := n || " lines"
+end
+procedure main()
+    local w0, n, alone, f, t, name, out
+    name := "threadbang.tmp"
+    out := open(name, "w")
+    every write(out, 1 to 500)
+    close(out)
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    alone := n / real(msnow() - w0)
+    every f := slowlines | firsttwo | plainfile do {
+        result := &null
+        t := spawn(create f(name))
+        n := 0
+        w0 := msnow()
+        until \result do { n +:= 1; every 1 to 200 }
+        wait(t)
+        write(image(f), ": ", result)
+        if f === slowlines then
+            write("kept computing while !f waited: ", if n / real(msnow() - w0) > alone / 4 then "yes" else "no")
+    }
+    remove(name)
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

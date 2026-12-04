@@ -22,6 +22,7 @@ $define SPECIAL_IN   8r700400            # window, DBM, messaging, ODBC
 $define D_File       16rB000000000000005
 $define EINTR        4
 
+external rt_io_genwait()                     # (rt_thread.ticn)
 external rt_msg_handoff(*File, word, int32, *Desc) : int32   # messaging reads on a helper (rt_msg.c)
 external rt_write_handoff(*Desc, int32, *Desc, *File, word) : int32   # writes on a helper (rt_helper.c)
 external rt_flush_handoff(*File, *Desc) : int32
@@ -214,6 +215,17 @@ function .read
        rt_io_handoff(IO_LINE, f, 0, res) ~= 0 then return S_Block
     if file_readline(f, res) ~= 0 then return S_Ret
     return S_Fail
+end
+
+# !f: hand the next line to a helper, as read() does; the thread's wait is
+# a generator's (W_IoGen: it is woken with S_Susp); 1 if handed off
+procedure .rt_bang_handoff(f:*File, res:*Desc) : int32
+    if iand(f.status, Fs_Read) ~= 0 & iand(f.status, Fs_Dir + SPECIAL_IN) = 0 & \f.fp &
+       rt_io_handoff(IO_LINE, f, 0, res) ~= 0 then {
+        rt_io_genwait()
+        return 1
+    }
+    return 0
 end
 
 function .reads

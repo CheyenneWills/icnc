@@ -1,8 +1,12 @@
-# Helper threads: design plan
+# Helper threads: design and record
 
-Status: stages 1 to 7 are implemented (`runtime/rt_helper.c`, the `W_Io`
-wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 to 16 say what they settled.
+Status: all eight stages are implemented (`runtime/rt_helper.c`, the
+`W_Io` and `W_IoGen` waits in `runtime/rt_thread.ticn`, the hand-offs in
+the built-ins that block, and the `S_Block` case at `!x` sites in
+`compiler/icnc.icn`).  Sections 1 to 7 are the plan as first written;
+sections 8, 10, 11 and 13 to 17 say what each stage settled, section 9
+why the order changed after stage 1, and section 12 records collector
+work that was tried and dropped.
 
 ## 1. Why
 
@@ -103,31 +107,36 @@ after stage 1 (section 9).
 1. **The framework and reading** (done, section 8): the queues, a pool
    of helpers, `W_Io`, the scheduler's wait, the busy rule, `THREADS`;
    `read` and `reads` of pipes, sockets, terminals and devices.
-2. **Pipes and sockets by readiness** (done, section 10).  One helper waits with `poll` on
-   every pipe and socket that a green thread is reading, and reads
+2. **Pipes and sockets by readiness** (done, section 10).  One helper
+   waits with `poll` on every pipe and socket that a green thread is
+   reading, and reads
    whichever is ready, so any number of threads can wait at once (the
    pool stays for what cannot be polled).  Handed-off reads of pipes and
    sockets use the descriptor and a small buffer of icnc's own per file,
    not the C library's `FILE`, whose lock would otherwise be held during
    the wait and stop a writer on the same file.
-3. **A timer thread** (done, section 11) in place of the time-slice signal, which interrupts
-   system calls (`EINTR`) in the libraries the later stages use.  It
+3. **A timer thread** (done, section 11) in place of the time-slice
+   signal, which interrupts system calls (`EINTR`) in the libraries the
+   later stages use.  It
    keeps the signal's meaning (10 ms of the process's processor time) and
    sets the same flags; `THREADS=no` keeps the signal.
-4. **Processes** (done, section 13): waiting for a child (`wait`, `system()`, closing a pipe).
+4. **Processes** (done, section 13): waiting for a child (`wait`,
+   `system()`, closing a pipe).
 5. **Network set-up** (done, section 14): connecting, accepting, host-name lookup.
-6. **Messaging and SQL** (done, section 15): the exchanges of messaging files and ODBC
-   queries.
+6. **Messaging and SQL** (done, section 15): the exchanges of messaging
+   files and ODBC queries.
 7. **Writing** to pipes and sockets that can fill up (done, section 16).
-8. **`!f`**: the file generator, which compiled code runs inline and so
-   cannot park a thread today: compiled code's handling of operators and
-   generator resumption learns that a thread waits.  (Everything stays on
-   the main thread: no thread-safety concern.)
+8. **`!f`** (done, section 17): the file generator, which compiled code
+   calls as an operator and so could not park a thread: compiled code's
+   handling of `!` and of generator resumption learns that a thread
+   waits.  (Everything stays on the main thread: no thread-safety
+   concern.)
 
 Not planned: running Icon threads in parallel, which would need every
 runtime global per thread, locking around the heap, and a collector that
-stops all threads; and collector work in helper threads, which touches the
-collector.
+stops all threads; and collector work in helper threads beyond releasing
+dead memory, which touches the collector (section 12: releasing was tried
+and gained nothing).
 
 ## 7. Decisions
 
@@ -343,3 +352,44 @@ it, and the record is made on the main thread.
 lines in order through a slow pipe; a socket whose reader is another
 thread that waits a second, which would hang if the write stopped every
 thread) and the UDP case in `tests/threadnet.icn` check it against Unicon.
+
+## 17. Stage 8 as implemented: `!f`
+
+`read(f)` can wait for a helper because it is a built-in function:
+`invoke` calls it, and a built-in that returns `S_Block` makes the thread
+wait and gives the scheduler the frame to run next.  `!x` is an operator
+and a generator: compiled code calls `op_bang`, and later `rt_genresume`,
+as plain functions that return a status, so a thread inside them had
+nowhere to go while it waited; and the compiler cannot tell `!f` from
+`!L` or `!s`, since the operand's type is known only at run time.
+
+So `!x` learned one more status rather than a new operator:
+
+* **The generator.**  `bang_file_resume`, which produces the next line of
+  `!f`, hands the read to a helper under the same conditions as `read()`
+  (`rt_bang_handoff`: the program has threads, no runtime code is
+  suspended on the native stack, the file may block) and returns
+  `S_Block`.  The wait is marked a generator's (`W_IoGen`), so `wake`
+  gives the thread `S_Susp` for a line instead of `S_Ret`; at end of file
+  it is `S_Fail`, as before.  On the first call, `gen_start` puts the
+  generator in its site before passing `S_Block` on, so that it can be
+  resumed once the thread is woken.
+* **Compiled code.**  At each `!x` site (and only there),
+  `generator_tail` adds one case to the switch on the status, both for
+  the first call and for resumption: `S_Block` goes to a block that calls
+  `rt_genwait`, which makes the thread wait and returns the frame to run
+  next; the thread continues in a new block that loads the status the
+  wake left in its frame and returns to the same switch.  Lists, strings,
+  tables and records never return `S_Block`, so `!` on them runs the
+  same code as before, with one more case in a switch.
+* **The other callers.**  `!` called as a procedure value goes through
+  `invoke`, which already handles `S_Block`; `rt_resume` now does too.
+  Runtime code that runs a generator on the native stack has
+  `rt_ncallproc` set, so `!f` there reads directly, as everything else
+  does inside nested calls.
+
+Still direct: `!m` over a messaging file, and `!f` over a file that is
+not a pipe, socket or terminal (a regular file does not wait).
+`tests/threadbang.icn` checks `!f` over a slow pipe (the main thread
+computing meanwhile), a loop that leaves the generator after two lines,
+and a regular file, against Unicon.

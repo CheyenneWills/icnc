@@ -167,7 +167,9 @@ saved resume point.
 Icon or `FUNC(name)` in C) that return `S_Ret`, `S_Fail` or `S_Susp`; a
 generator leaves a `Gen` in the site slot, whose resume function produces
 the next result.  They run on the native stack and never transfer
-control, except the few that block a thread (`S_Block`).
+control, except the few that block a thread (`S_Block`).  One generator
+can return `S_Block` too: `!f`, when a helper reads the file's next line;
+compiled code handles it at each `!x` site (`generator_tail`).
 
 **Fast paths.**  The compiler emits inline code for the common cases and
 calls the runtime otherwise, testing the descriptors' type words, in the
@@ -206,10 +208,13 @@ while runtime code is suspended on the native stack (`rt_ncallproc`, see
 below).
 
 **Helper threads** (`runtime/rt_helper.c`, `doc/threads.md`): with
-`THREADS=yes`, a green thread's `read` or `reads` of a pipe, socket or
-terminal is performed by an operating-system thread while the green
-thread waits (`W_Io`); helpers work only on C data, and the main thread
-turns their results into Icon values at a safe point.
+`THREADS=yes`, a green thread's blocking system calls (reads and writes
+of pipes, sockets and terminals, process waits, network set-up,
+messaging and SQL) are performed by operating-system threads while the
+green thread waits (`W_Io`); helpers work only on C data, and the main
+thread turns their results into Icon values at a safe point.  A pool
+runs the calls that block; one poll helper waits on every pipe and
+socket at once; a timer thread asks for the time slice.
 
 **Calling Icon from the runtime** (`rt_callproc`, used by pattern matching
 and signal handlers) runs a nested transfer loop on the native stack,

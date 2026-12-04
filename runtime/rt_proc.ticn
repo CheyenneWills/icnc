@@ -561,6 +561,7 @@ procedure .rt_resume(f:*Frame, res:*Desc, site:*Desc, k:int32) : *Frame
         return nf
     }
     f.sig := rt_genresume(res, site)
+    if f.sig = S_Block then return rt_block(f, k)        # !f: the thread waits
     return &null
 end
 
