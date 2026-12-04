@@ -249,18 +249,18 @@ function .open
     mp := mode.v
     every i := 0 to mode.dw - 1 do {
         c := ior(mp[i], 32)                       # lower case
-        if c = 114 then st := ior(st, Fs_Read)                      # r
-        else if c = 119 then st := ior(st, Fs_Write)                # w
-        else if c = 99 then {                                       # c
+        if c = ord("r") then st := ior(st, Fs_Read)
+        else if c = ord("w") then st := ior(st, Fs_Write)
+        else if c = ord("c") then {
             st := ior(st, Fs_Write)
             creat := 1
-        } else if c = 97 then {                                       # a
+        } else if c = ord("a") then {
             st := ior(st, Fs_Write)
             app := 1
-        } else if c = 98 then st := ior(st, Fs_Read + Fs_Write)       # b
-        else if c = 116 then &null                                  # t
-        else if c = 117 then untrans := 1                           # u
-        else if c = 112 then pipe := 1                              # p
+        } else if c = ord("b") then st := ior(st, Fs_Read + Fs_Write)
+        else if c = ord("t") then &null
+        else if c = ord("u") then untrans := 1
+        else if c = ord("p") then pipe := 1
         else rt_error(209, mode)
     }
     if st = 0 then st := Fs_Read

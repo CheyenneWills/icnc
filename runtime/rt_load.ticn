@@ -316,8 +316,8 @@ end
 
 # &eventsource, &eventcode, &eventvalue (read through rt_keyword)
 procedure .rt_event_keyword(kn:*byte, res:*Desc) : int32
-    if kn[5] = 115 then res[0] := rt_curprog.evsource       # eventsource
-    else if kn[5] = 99 then res[0] := rt_curprog.evcode     # eventcode
+    if kn[5] = ord("s") then res[0] := rt_curprog.evsource  # eventsource
+    else if kn[5] = ord("c") then res[0] := rt_curprog.evcode   # eventcode
     else res[0] := rt_curprog.evvalue
     return S_Ret
 end

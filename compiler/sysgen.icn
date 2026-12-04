@@ -59,6 +59,8 @@
 #          popcount(w)                        the number of 1 bits
 #          stack_alloc(n)                     n bytes of native stack
 #          sjlj_longjmp(buf)                  back to compiled code's setjmp
+#          ord("c")    a character's code, as a constant (a one-character
+#                      literal only): p[0] = ord("+")
 #          atomic_or(p, v), atomic_xchg(p, v) atomic update of the word at p
 #          float_round(r)                     r rounded to single precision
 #          tail_transfer(nf)                  in a step function: run frame nf
@@ -72,7 +74,7 @@
 #
 ############################################################################
 
-global SYS_DATA, SYS_DEFS, sys_data, SYS_PRIVATE, SYS_FUNCS, SYS_INTRINSICS, SYS_REC, SYS_PROC, SYS_EXT, SYS_SIG, SYS_GLOB, SYS_INLINE, sys_cur
+global SYS_DATA, SYS_DEFS, sys_data, SYS_PRIVATE, SYS_FUNCS, SYS_INTRINSICS, SYS_CSTRTEXT, SYS_REC, SYS_PROC, SYS_EXT, SYS_SIG, SYS_GLOB, SYS_INLINE, sys_cur
 global sl, stmp, sblk, sterm, svars, sstack, svstack, slabs, sdecls, sretty, spname
 global sjoin, sdone, sallocas, sallocpos, sline, sresume
 
@@ -92,7 +94,9 @@ procedure sys_init()
        "checked_add", "checked_sub", "checked_mul", "unsigned_add", "unsigned_sub",
        "unsigned_mul", "unsigned_div", "unsigned_rem", "unsigned_lt", "unsigned_le",
        "unsigned_gt", "unsigned_ge", "shift_left", "shift_right", "shift_right_arith",
-       "real_bits", "bits_real", "popcount", "stack_alloc", "sjlj_longjmp", "atomic_or", "atomic_xchg", "float_round", "tail_transfer"])
+       "real_bits", "bits_real", "popcount", "stack_alloc", "sjlj_longjmp", "atomic_or", "atomic_xchg", "float_round", "tail_transfer",
+       "ord"])
+    SYS_CSTRTEXT := table()
     SYS_REC := table()
     SYS_PROC := table()
     SYS_EXT := table()
@@ -781,7 +785,7 @@ procedure sys_cond(c)
 end
 
 procedure sys_instr(p, ins)
-    local op, a, e, x, y, r, t, L, s, f, rec, n, args, fn, cc, ext, k
+    local op, a, e, x, y, r, t, L, s, f, rec, n, args, fn, cc, ext, k, nm
     op := ins.op
     a := ins.args
     if op == "line" then sline := a[1]
@@ -838,7 +842,8 @@ procedure sys_instr(p, ins)
         "str": {
             # a C string: a NUL-terminated private constant
             x := p.consts[integer(a[1])]
-            spush(sysent("rv", sys_cstring(x[2]), "*byte"))
+            spush(sysent("rv", nm := sys_cstring(x[2]), "*byte"))
+            SYS_CSTRTEXT[nm] := x[2]          # for ord("c")
         }
         "var": {
             x := p.locals[integer(a[1]) + 1]
@@ -994,7 +999,7 @@ procedure sys_instr(p, ins)
 end
 
 procedure sys_invoke(n)
-    local args, fn, i, x, y, sig, ret, s, r, v, callee
+    local args, fn, i, x, y, sig, ret, s, r, v, callee, t
     args := []
     every 1 to n do push(args, spop())
     fn := spop()
@@ -1077,6 +1082,17 @@ procedure sys_invoke(n)
             # n bytes on the native stack, freed when the procedure returns
             x := ival(args[1])
             spush(sysent("rv", stmpv("alloca i8, i64 " || x.v || ", align 16"), "*byte"))
+            return
+        }
+        "ord": {
+            # a character's code, computed here: ord("+") is 43.  The
+            # literal's constant is dropped and its number given back, so
+            # the module is what the number itself would have produced.
+            (*args = 1 & t := \SYS_CSTRTEXT[args[1].v] & *t = 1) |
+                fatal(spname || ": ord() takes a one-character string literal")
+            delete(sdecls, args[1].v)
+            if args[1].v == "@.s." || spname || "." || stmp then stmp -:= 1
+            spush(sysent("rv", string(ord(t)), "word"))
             return
         }
         "popcount": {

@@ -10,13 +10,6 @@ external dl_sort_numeric : word        # the configured Unicon's (rt_builtin.tic
 external dl_real_digits : word
 external rt_window_kw_set(int32, *Desc) : int32
 
-$define KW_Subject  0
-$define KW_Pos      1
-$define KW_Random   2
-$define KW_Trace    3
-$define KW_Error    4
-$define KW_Dump     5
-$define KW_Progname 6
 $define T_Null      0
 $define T_External  19
 $define INT64_MAX   9223372036854775807
@@ -53,17 +46,17 @@ external dval(*Desc) : double
 inline isdigit, isspace, isalpha
 
 procedure .isdigit(c:word) : int32
-    if c >= 48 & c <= 57 then return 1
+    if c >= ord("0") & c <= ord("9") then return 1
     return 0
 end
 
 procedure .isalpha(c:word) : int32
-    if (c >= 65 & c <= 90) | (c >= 97 & c <= 122) then return 1
+    if (c >= ord("A") & c <= ord("Z")) | (c >= ord("a") & c <= ord("z")) then return 1
     return 0
 end
 
 procedure .isspace(c:word) : int32
-    if c = (32 | 9 | 10 | 11 | 12 | 13) then return 1
+    if c = (ord(" ") | ord("\t") | ord("\n") | ord("\v") | ord("\f") | ord("\r")) then return 1
     return 0
 end
 
@@ -117,10 +110,10 @@ procedure .deref(s:*Desc, d:*Desc)
         else if k.kind = KW_Error then mkint(d, k_error)
         else if k.kind = KW_Dump then mkint(d, k_dump)
         else if k.kind = KW_Progname then d[0] := k_progname
-        else if k.kind = 7 then d[0] := rt_curprog.evsource      # &eventsource ...
-        else if k.kind = 8 then d[0] := rt_curprog.evcode
-        else if k.kind = 9 then d[0] := rt_curprog.evvalue
-        else if k.kind >= 10 & k.kind <= 14 then rt_window_kw_get(k.kind, d)   # &window, &x ...
+        else if k.kind = KW_Eventsource then d[0] := rt_curprog.evsource      # &eventsource ...
+        else if k.kind = KW_Eventcode then d[0] := rt_curprog.evcode
+        else if k.kind = KW_Eventvalue then d[0] := rt_curprog.evvalue
+        else if k.kind >= KW_Window & k.kind <= KW_Col then rt_window_kw_get(k.kind, d)   # &window, &x ...
         else mkint(d, 0)
         return
     }
@@ -182,12 +175,12 @@ procedure .assign(var:*Desc, val:*Desc) : int32
         } else if k.kind = KW_Progname then {
             if rt_cnv_str(val, s) = 0 then rt_error(103, val)
             k_progname := s
-        } else if k.kind = 7 then {
+        } else if k.kind = KW_Eventsource then {
             deref(val, s)
             rt_curprog.evsource := s
-        } else if k.kind = 8 then deref(val, rt_curprog.evcode)
-        else if k.kind = 9 then deref(val, rt_curprog.evvalue)
-        else if k.kind >= 10 & k.kind <= 14 then {
+        } else if k.kind = KW_Eventcode then deref(val, rt_curprog.evcode)
+        else if k.kind = KW_Eventvalue then deref(val, rt_curprog.evvalue)
+        else if k.kind >= KW_Window & k.kind <= KW_Col then {
             deref(val, s)
             return rt_window_kw_set(k.kind, s)
         }
@@ -204,11 +197,11 @@ end
 # case), or 0
 procedure .magnitude(c:word) : word
     c := ior(c, 32)
-    if c = 107 then return 1                   # k
-    if c = 109 then return 2                   # m
-    if c = 103 then return 3                   # g
-    if c = 116 then return 4                   # t
-    if c = 112 then return 5                   # p
+    if c = ord("k") then return 1
+    if c = ord("m") then return 2
+    if c = ord("g") then return 3
+    if c = ord("t") then return 4
+    if c = ord("p") then return 5
     return 0
 end
 
@@ -218,14 +211,14 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
     local digits:word, d:double, isnum:int32, p0:*byte, sfx:word, n:word, t:*byte
     p0 := p
     neg := 0
-    if p[0] = (43 | 45) then {                 # + -
-        if p[0] = 45 then neg := 1
+    if p[0] = (ord("+") | ord("-")) then {
+        if p[0] = ord("-") then neg := 1
         p +:= 1
     }
     if p[0] = 0 then return 0
     # [dialect] -unicon: a decimal integer may end in a magnitude suffix
     # (1k = 1024, 1m = 1024^2, ... 1p = 1024^5); Icon 9.5 has none
-    if icn_compat ~= 0 then {
+    if icn_compat = DIALECT_UNICON then {
         q := p
         while isdigit(q[0]) ~= 0 do q +:= 1
         if q > p & q[1] = 0 then {
@@ -245,7 +238,7 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
     r := &null
     q := p
     while q[0] ~= 0 do {
-        if q[0] = (114 | 82) then {             # r R
+        if q[0] = (ord("r") | ord("R")) then {
             r := q
             break
         }
@@ -256,7 +249,7 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
         q := p
         while q < r do {
             if isdigit(q[0]) = 0 then return 0
-            base := base * 10 + q[0] - 48
+            base := base * 10 + q[0] - ord("0")
             if base > 36 then return 0
             q +:= 1
         }
@@ -266,8 +259,8 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
         q := r + 1
         while q[0] ~= 0 do {
             c := q[0]
-            if isdigit(c) ~= 0 then dv := c - 48
-            else if isalpha(c) ~= 0 then dv := ior(c, 32) - 97 + 10
+            if isdigit(c) ~= 0 then dv := c - ord("0")
+            else if isalpha(c) ~= 0 then dv := ior(c, 32) - ord("a") + 10
             else return 0
             if dv >= base then return 0
             if unsigned_gt(v, unsigned_div(INT64_MAX - dv, base)) then big := 1
@@ -304,7 +297,7 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
         q +:= 1
         digits +:= 1
     }
-    if q[0] = 46 then {                        # .
+    if q[0] = ord(".") then {
         q +:= 1
         while isdigit(q[0]) ~= 0 do {
             q +:= 1
@@ -312,9 +305,9 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
         }
     }
     if digits = 0 then return 0
-    if q[0] = (101 | 69) then {                # e E
+    if q[0] = (ord("e") | ord("E")) then {
         q +:= 1
-        if q[0] = (43 | 45) then q +:= 1
+        if q[0] = (ord("+") | ord("-")) then q +:= 1
         if isdigit(q[0]) = 0 then return 0
         while isdigit(q[0]) ~= 0 do q +:= 1
     }
@@ -396,29 +389,29 @@ procedure .rtos(r:double, buf:*byte)
     local s:*byte, n:word, i:word, hasdot:int32
     s := buf + 1
     # [dialect] digits of a real: Icon 9.5 10, Unicon as probed (16)
-    if icn_compat ~= 0 then snprintf(s, 60, "%.*g", dl_real_digits, r + 0.0)
+    if icn_compat = DIALECT_UNICON then snprintf(s, 60, "%.*g", dl_real_digits, r + 0.0)
     else snprintf(s, 60, "%.10g", r + 0.0)
-    if s[0] = 46 then {                       # .5 -> 0.5
+    if s[0] = ord(".") then {                 # .5 -> 0.5
         s -:= 1
-        s[0] := 48
-    } else if s[0] = 45 & s[1] = 46 then {      # -.5 -> -0.5
+        s[0] := ord("0")
+    } else if s[0] = ord("-") & s[1] = ord(".") then {   # -.5 -> -0.5
         n := strlen(s)
         memmove(s + 1, s, n + 1)
-        s[0] := 45
-        s[1] := 48
+        s[0] := ord("-")
+        s[1] := ord("0")
     }
     n := strlen(s)
     hasdot := 0
     every i := 0 to n - 1 do
-        if s[i] = (46 | 101 | 69 | 110 | 105) then hasdot := 1     # . e E n(an) i(nf)
+        if s[i] = (ord(".") | ord("e") | ord("E") | ord("n") | ord("i")) then hasdot := 1   # . e E n(an) i(nf)
     if hasdot = 0 then {
-        s[n] := 46
-        s[n + 1] := 48
+        s[n] := ord(".")
+        s[n + 1] := ord("0")
         s[n + 2] := 0
         n +:= 2
     }
-    if s[n - 1] = 46 then {
-        s[n] := 48
+    if s[n - 1] = ord(".") then {
+        s[n] := ord("0")
         s[n + 1] := 0
     }
     if s ~= buf then memmove(buf, s, strlen(s) + 1)
@@ -606,24 +599,39 @@ procedure .hashdesc(d:*Desc) : uword
     return shift_right(d.v, 4) * 16r9E3779B97F4A7C15
 end
 
-# the sort order of types
+# the sort order of types (order, anycmp): Icon's, null first
+$define ORD_NULL        0
+$define ORD_INTEGER     1
+$define ORD_REAL        2
+$define ORD_STRING      3
+$define ORD_CSET        4
+$define ORD_FILE        5
+$define ORD_COEXPR      6
+$define ORD_PROC        7
+$define ORD_LIST        8
+$define ORD_SET         9
+$define ORD_TABLE       10
+$define ORD_RECORD      11
+$define ORD_EXTERNAL    12
+$define ORD_OTHER       13
+
 procedure .order(d:*Desc) : word
     local t:word
-    if isqual(d) ~= 0 then return 3
+    if isqual(d) ~= 0 then return ORD_STRING
     t := dtype(d)
-    if t = T_Null then return 0
-    if t = (T_Integer | T_Lrgint) then return 1
-    if t = T_Real then return 2
-    if t = T_Cset then return 4
-    if t = T_File then return 5
-    if t = T_Coexpr then return 6
-    if t = T_Proc then return 7
-    if t = T_List then return 8
-    if t = T_Set then return 9
-    if t = T_Table then return 10
-    if t = T_Record then return 11
-    if t = T_External then return 12
-    return 13
+    if t = T_Null then return ORD_NULL
+    if t = (T_Integer | T_Lrgint) then return ORD_INTEGER
+    if t = T_Real then return ORD_REAL
+    if t = T_Cset then return ORD_CSET
+    if t = T_File then return ORD_FILE
+    if t = T_Coexpr then return ORD_COEXPR
+    if t = T_Proc then return ORD_PROC
+    if t = T_List then return ORD_LIST
+    if t = T_Set then return ORD_SET
+    if t = T_Table then return ORD_TABLE
+    if t = T_Record then return ORD_RECORD
+    if t = T_External then return ORD_EXTERNAL
+    return ORD_OTHER
 end
 
 procedure .blockid(d:*Desc) : word
@@ -653,48 +661,48 @@ procedure .anycmp(a:*Desc, b:*Desc) : int32
     local pa:*Proc, pb:*Proc, ra:*Record, rb:*Record, c:word
     oa := order(a)
     ob := order(b)
-    if icn_compat ~= 0 & dl_sort_numeric ~= 0 & oa = (1 | 2) & ob = (1 | 2) & oa ~= ob then {
+    if icn_compat = DIALECT_UNICON & dl_sort_numeric ~= 0 & oa = (ORD_INTEGER | ORD_REAL) & ob = (ORD_INTEGER | ORD_REAL) & oa ~= ob then {
         # [dialect] sorting: Unicon orders integers and reals by value, equal
         # ones as they were (sort is stable); Icon 9.5 puts every integer
         # before every real
-        if oa = 1 then { x := numval(a); y := dval(b) } else { x := dval(a); y := numval(b) }
+        if oa = ORD_INTEGER then { x := numval(a); y := dval(b) } else { x := dval(a); y := numval(b) }
         if x < y then return -1
         if x > y then return 1
         return 0
     }
     if oa ~= ob then return sign(oa - ob)
-    if oa = 0 then return 0
-    if oa = 1 then {
+    if oa = ORD_NULL then return 0
+    if oa = ORD_INTEGER then {
         if a.dw = D_Lrgint | b.dw = D_Lrgint then return big_cmp(a, b)
         if a.v < b.v then return -1
         if a.v > b.v then return 1
         return 0
     }
-    if oa = 2 then {
+    if oa = ORD_REAL then {
         x := dval(a)
         y := dval(b)
         if x < y then return -1
         if x > y then return 1
         return 0
     }
-    if oa = 3 then return lexcmp(a, b)
-    if oa = 4 then {
+    if oa = ORD_STRING then return lexcmp(a, b)
+    if oa = ORD_CSET then {
         rt_cnv_str(a, sa)
         rt_cnv_str(b, sb)
         return lexcmp(sa, sb)
     }
-    if oa = 5 then {
+    if oa = ORD_FILE then {
         fa := a.v
         fb := b.v
         return lexcmp(fa.name, fb.name)
     }
-    if oa = 7 then {
+    if oa = ORD_PROC then {
         pa := a.v
         pb := b.v
         return lexcmp(pa.name, pb.name)
     }
-    if oa = 12 then return sign(rt_ext_cmp(a, b))
-    if oa = 11 then {
+    if oa = ORD_EXTERNAL then return sign(rt_ext_cmp(a, b))
+    if oa = ORD_RECORD then {
         ra := a.v
         rb := b.v
         if ra.rt ~= rb.rt then {

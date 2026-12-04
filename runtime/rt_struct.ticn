@@ -13,8 +13,6 @@ $include "rt_types.ticn"
 
 $define INT_MIN -9223372036854775808
 $define BIG_POWER 5
-$define KW_Subject 0
-$define KW_Random 2
 
 external pow(double, double) : double
 external big_powri(double, *Desc) : double
@@ -281,7 +279,7 @@ procedure .op_toby(res:*Desc, site:*Desc, a:*Desc, b:*Desc, c:*Desc) : int32
     deref(b, bv)
     deref(c, cv)
     # [dialect] to-by: Icon 9.5 integers only, Unicon reals too
-    if icn_compat = 0 then {                     # Icon 9.5: integers only
+    if icn_compat = DIALECT_ICON then {                     # Icon 9.5: integers only
         if rt_cnv_int(av, addr(i)) = 0 then rt_error(101, av)
         if rt_cnv_int(bv, addr(j)) = 0 then rt_error(101, bv)
         if rt_cnv_int(cv, addr(k)) = 0 then rt_error(101, cv)
@@ -642,9 +640,9 @@ procedure .op_bang(res:*Desc, site:*Desc, x:*Desc) : int32
     local xv:Desc, g:*Gen, t:word, l:*List, f:*File
     deref(x, xv)
     # [dialect] !n: Unicon generates 1 to n
-    if icn_compat ~= 0 & xv.dw = D_Integer then       # Unicon: !n generates 1 to n
+    if icn_compat = DIALECT_UNICON & xv.dw = D_Integer then       # Unicon: !n generates 1 to n
         return int_toby(res, site, 1, xv.v, 1)
-    if icn_compat ~= 0 & xv.dw = D_Lrgint then return S_Fail
+    if icn_compat = DIALECT_UNICON & xv.dw = D_Lrgint then return S_Fail
     t := dtype(xv)
     if isqual(xv) = 0 & t = T_File & iand((f := xv.v).status, Fs_Dbm) ~= 0 then
         return rt_dbm_gen(res, site, f, 1)

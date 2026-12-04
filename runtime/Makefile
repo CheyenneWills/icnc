@@ -16,7 +16,7 @@ ISRCS   = rt_table.ticn rt_list.ticn rt_gc.ticn rt_arith.ticn rt_struct.ticn rt_
 .PRECIOUS: %.ll
 IBCS    = $(ISRCS:.ticn=.bc)
 ICNC_SYS = ../bin/icnc-boot
-HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h
+HDRS    = rt.h rt_graphics.h builtins.def arity.h version.h errjump.h ids.h
 
 
 # icnc's version (../version.sh), rewritten only when it changes: built
@@ -44,13 +44,18 @@ errjump: FORCE
 	esac; \
 	echo $$v > $@.tmp && (cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@)
 
+# the numbers the compiler and runtime share, for C (from ../compiler/ids.icn)
+ids.h: ../compiler/ids.icn
+	(echo "/* generated from compiler/ids.icn by runtime/Makefile: do not edit */"; \
+	 sed -n 's/^\$$define[ \t]*\([A-Za-z_0-9]*\)[ \t]*\(-*[0-9][0-9]*\).*/#define \1 (\2)/p' ../compiler/ids.icn) > $@
+
 errjump.h: errjump
 	echo "#define ICNC_ERRJUMP_$$(tr a-z A-Z < errjump) 1" > $@
 
 librt.bc: version errjump $(BCS) $(IBCS)
 	llvm-link $(BCS) $(IBCS) -o $@
 
-%.ll: %.ticn rt_types.ticn $(ICNC_SYS)
+%.ll: %.ticn rt_types.ticn ../compiler/ids.icn $(ICNC_SYS)
 	ICNC_HOME=$(CURDIR)/.. $(ICNC_SYS) -sys -o $@ $<
 
 %.bc: %.ll
@@ -96,7 +101,7 @@ dialect.inc: probe/probe.icn probe/dialect.default builtins.def dialect.home $(i
 rt_builtin.ll: builtins.inc dialect.inc
 
 clean:
-	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h dialect.home
+	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h ids.h dialect.home
 
 FORCE:
 .PHONY: clean FORCE

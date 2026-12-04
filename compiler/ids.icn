@@ -1,0 +1,95 @@
+#
+# ids.icn -- the numbers the compiler and the runtime share.  The compiler
+# (icnc.icn) and the typed runtime (runtime/rt_types.ticn) include this
+# file; runtime/Makefile makes runtime/ids.h from it for the C runtime.
+# Change a value here only, and rebuild everything.
+#
+# Lines of the form "$define NAME number" are copied to ids.h; keep them
+# that way.
+#
+
+# the dialect a program was compiled for (icn_compat; icnc -unicon)
+$define DIALECT_ICON            0       # Arizona Icon 9.5
+$define DIALECT_UNICON          1       # Unicon
+
+# keywords with a value: rt_keyword(id, res)
+$define KEY_NULL                0
+$define KEY_FAIL                1
+$define KEY_CSET                2
+$define KEY_ASCII               3
+$define KEY_LETTERS             4
+$define KEY_UCASE               5
+$define KEY_LCASE               6
+$define KEY_DIGITS              7
+$define KEY_INPUT               8
+$define KEY_OUTPUT              9
+$define KEY_ERROUT              10
+$define KEY_E                   11
+$define KEY_PI                  12
+$define KEY_PHI                 13
+$define KEY_TIME                14
+$define KEY_CLOCK               15
+$define KEY_DATE                16
+$define KEY_VERSION             17
+$define KEY_MAIN                18
+$define KEY_CURRENT             19
+$define KEY_SOURCE              20
+$define KEY_LINE                21
+$define KEY_FILE                22
+$define KEY_DATELINE            23
+$define KEY_LEVEL               24
+$define KEY_FEATURES            25      # its first value (&features generates)
+$define KEY_HOST                26
+$define KEY_PROGNAME            27
+$define KEY_ERRORNUMBER         28
+$define KEY_ERRORTEXT           29
+$define KEY_ERRORVALUE          30
+$define KEY_COLLECTIONS         31      # its first value
+$define KEY_REGIONS             32
+$define KEY_STORAGE             33
+$define KEY_ALLOCATED           34
+$define KEY_UNUSED              37      # (fails)
+$define KEY_ERRNO               38
+$define KEY_NOW                 39
+$define KEY_EVENTSOURCE         40
+$define KEY_EVENTCODE           41
+$define KEY_EVENTVALUE          42
+$define KEY_INTERVAL            47      # graphics (rt_window.c)
+$define KEY_CONTROL             48
+$define KEY_META                49
+$define KEY_SHIFT               50
+# the mouse and resize events, whose values are Icon's event codes
+$define KEY_LDRAG               -1
+$define KEY_MDRAG               -2
+$define KEY_RDRAG               -3
+$define KEY_LPRESS              -4
+$define KEY_MPRESS              -5
+$define KEY_RPRESS              -6
+$define KEY_LRELEASE            -7
+$define KEY_MRELEASE            -8
+$define KEY_RRELEASE            -9
+$define KEY_RESIZE              -10
+
+# keywords that generate: rt_kwgen(id, ...)
+$define GENKEY_FEATURES         0
+$define GENKEY_COLLECTIONS      1
+$define GENKEY_REGIONS          2
+$define GENKEY_STORAGE          3
+$define GENKEY_ALLOCATED        4
+
+# keywords that are variables: the kind of their trapped variable (Tvkywd)
+$define KW_Subject              0
+$define KW_Pos                  1
+$define KW_Random               2
+$define KW_Trace                3
+$define KW_Error                4
+$define KW_Dump                 5
+$define KW_Progname             6
+$define KW_Eventsource          7
+$define KW_Eventcode            8
+$define KW_Eventvalue           9
+$define KW_Window               10      # graphics (rt_window.c), to KW_Col
+$define KW_X                    11
+$define KW_Y                    12
+$define KW_Row                  13
+$define KW_Col                  14

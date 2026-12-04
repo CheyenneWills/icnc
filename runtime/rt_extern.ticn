@@ -159,7 +159,7 @@ function .loadfunc
             # with an underscore, for some systems
             n := strlen(fname)
             u := stack_alloc(n + 2)
-            u[0] := 95
+            u[0] := ord("_")
             memcpy(u + 1, fname, n + 1)
             fn := dlsym(handle, u)
         }

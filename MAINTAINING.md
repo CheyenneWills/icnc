@@ -28,7 +28,8 @@ language, so most work will follow Unicon.  Both are handled the same way.
    in a copy, so that the source repositories stay clean.
 3. **Never edit generated files**: `runtime/builtins.def`,
    `runtime/builtins.inc`, `runtime/dialect.inc`, `runtime/version`,
-   `runtime/version.h` and `compiler/version.icn` are rebuilt by the
+   `runtime/version.h`, `runtime/errjump`, `runtime/errjump.h`,
+   `runtime/ids.h` and `compiler/version.icn` are rebuilt by the
    Makefiles.  Change their sources instead.  The version comes from git;
    to release one, tag the commit (`git tag -a v0.02`).
 4. **Keep the bootstrap exact.**  `make` must still report that stages 1
@@ -38,9 +39,20 @@ language, so most work will follow Unicon.  Both are handled the same way.
    behave differently tests `icn_compat` (runtime) or `opt_unicon`
    (compiler) and carries a `[dialect]` comment saying what differs.  Keep
    that true for anything you add: `grep -n '\[dialect\]' compiler/*.icn
-   runtime/*` should find every such place.
+   runtime/*` should find every such place.  Test the dialect by name, never by its
+   number: `icn_compat = DIALECT_UNICON` or `icn_compat = DIALECT_ICON`.
+6. **No bare numbers for things that have names.**
+   * Numbers the compiler and the runtime share (dialects, keyword ids,
+     the kinds of keyword variables) are defined once, in
+     `compiler/ids.icn`.  The compiler and the typed runtime include it,
+     and `runtime/Makefile` generates `runtime/ids.h` from it for C.  Add
+     new shared numbers there, never as a second copy.
+   * In typed Icon, write a character as `ord("c")` (`p[0] = ord("+")`,
+     `c - ord("0")`): the typed compiler turns it into the number.
+   * Other codes used within one module get `$define`d names there (as
+     `ORD_INTEGER` and the other type-order codes in `rt_value.ticn`).
 
-6. **Keep the style.**  C is formatted with clang-format, using the
+7. **Keep the style.**  C is formatted with clang-format, using the
    project's `.clang-format` (`clang-format -i runtime/*.[ch]`): 4-space
    indent, braces attached to control statements, a function's brace on
    its own line.  Icon and typed Icon use the same 4-space indent and brace

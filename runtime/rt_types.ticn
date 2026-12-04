@@ -138,6 +138,7 @@ $define D_Method  16rB000000000000022
 $define T_Tvkywd_ 22
 record .Tvkywd(title:word, kind:int32)
 
+$include "../compiler/ids.icn"  # numbers shared with the compiler (DIALECT_, KEY_, KW_ ...)
 external icn_compat : int32
 external k_pos : word
 external k_random : word

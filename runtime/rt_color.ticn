@@ -98,7 +98,7 @@ procedure .parsecolor(w:*byte, buf:*byte, r:*word, g:*word, b:*word) : int32
         return 0
     }
     # try interpreting as a hexadecimal value
-    if buf[0] = 35 then {
+    if buf[0] = ord("#") then {
         buf +:= 1
         len := 0
         while isalnum(buf[len]) ~= 0 do len +:= 1
@@ -176,8 +176,8 @@ procedure .colorphrase(buf:*byte, r:*word, g:*word, b:*word) : int32
     # copy the spec, lowering case and replacing spaces and hyphens with NULs
     i := 0
     while (c := buf[i]) ~= 0 & i < MAXCOLORNAME - 1 do {
-        if c >= 65 & c <= 90 then cbuffer[i] := c + 32
-        else if c = (32 | 45) then cbuffer[i] := 0
+        if c >= ord("A") & c <= ord("Z") then cbuffer[i] := c + 32
+        else if c = (ord(" ") | ord("-")) then cbuffer[i] := 0
         else cbuffer[i] := c
         i +:= 1
     }
@@ -438,8 +438,8 @@ procedure .rt_palnum(d:*Desc) : int32
     if rt_cnv_str(d, sd) = 0 then return -1
     s := rt_cname(sd)
     if sscanf(s, "%c%d%c", addr(c), addr(n), addr(x)) ~= 2 then return 0
-    if c = 99 & n >= 1 & n <= 6 then return n
-    if c = 103 & n >= 2 & n <= 256 then return -n
+    if c = ord("c") & n >= 1 & n <= 6 then return n
+    if c = ord("g") & n >= 2 & n <= 256 then return -n
     return 0
 end
 

@@ -246,7 +246,7 @@ function .proc
     # procedure calling proc, and each level is one caller further out; in
     # another, level 0 is the procedure that created it and there is no
     # other level (as Unicon 13.3 reports).  Icon 9.5: proc fails.
-    if icn_compat ~= 0 & isqual(x) = 0 & dtype(x) = T_Coexpr then {
+    if icn_compat = DIALECT_UNICON & isqual(x) = 0 & dtype(x) = T_Coexpr then {
         i := optint(nargs, argv, 1, 1)
         if i < 0 then return S_Fail
         c := x.v
@@ -480,7 +480,7 @@ function .trim
     # Unicon's third argument: -1 (the default) trailing, 1 leading, 0 both
     ends := -1
     # [dialect] trim(): Unicon's third argument
-    if icn_compat ~= 0 then ends := optint(nargs, argv, 2, -1)
+    if icn_compat = DIALECT_UNICON then ends := optint(nargs, argv, 2, -1)
     p := s.v
     n := s.dw
     if ends > -1 then
@@ -887,7 +887,7 @@ function .insert
         if nargs < 2 then table_insert(t, nulldesc, nulldesc)
         i := 1
         # [dialect] insert(): Unicon inserts every argument, Icon 9.5 one
-        while i < nargs & (icn_compat ~= 0 | i < 2) do {
+        while i < nargs & (icn_compat = DIALECT_UNICON | i < 2) do {
             table_insert(t, argv[i], nulldesc)
             i +:= 1
         }
@@ -936,7 +936,7 @@ function .delete
     if nargs < 2 then table_delete(t, nulldesc)
     i := 1
     # [dialect] delete(): Unicon deletes every argument, Icon 9.5 one
-    while i < nargs & (icn_compat ~= 0 | i < 2) do {
+    while i < nargs & (icn_compat = DIALECT_UNICON | i < 2) do {
         table_delete(t, argv[i])
         i +:= 1
     }
@@ -947,7 +947,7 @@ end
 function .member
     local c:*Cset, i:word, str:Desc, k:word, p:*byte, t:*Table, key:*Desc
     # [dialect] member(c, s): Unicon only
-    if icn_compat ~= 0 & isqual(arg(nargs, argv, 0)) = 0 & dtype(arg(nargs, argv, 0)) = T_Cset then {
+    if icn_compat = DIALECT_UNICON & isqual(arg(nargs, argv, 0)) = 0 & dtype(arg(nargs, argv, 0)) = T_Cset then {
         # Unicon: member(c, s, ...) succeeds if every character is in c
         c := argv[0].v
         every i := 1 to nargs - 1 do {
@@ -1267,7 +1267,7 @@ end
 procedure .minmax(res:*Desc, nargs:int32, argv:*Desc, wantmax:word) : int32
     local best:Desc, l:*List, first:word, b:*Lelem, j:word, e:*Desc, i:word, n:Desc
     # [dialect] min()/max(): Unicon compares any values
-    if icn_compat ~= 0 then {
+    if icn_compat = DIALECT_UNICON then {
         # Unicon: generic comparison (anycmp); a single list is searched
         if nargs = 0 then return S_Fail
         best := argv[0]

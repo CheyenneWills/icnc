@@ -19,11 +19,11 @@ procedure .rt_init_arity()
     i := 0
     while \arities[i].p do {
         # [dialect] Icon 9.5 parameter counts unless -unicon
-        if arities[i].icononly = 0 | icn_compat = 0 then arities[i].p.nparam := arities[i].n
+        if arities[i].icononly = 0 | icn_compat = DIALECT_ICON then arities[i].p.nparam := arities[i].n
         i +:= 1
     }
     # [dialect] -unicon: the parameter counts of the configured Unicon
-    if icn_compat ~= 0 then {
+    if icn_compat = DIALECT_UNICON then {
         i := 0
         while \unicon_arities[i].p do {
             unicon_arities[i].p.nparam := unicon_arities[i].n

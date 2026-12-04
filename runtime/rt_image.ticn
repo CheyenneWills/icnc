@@ -71,26 +71,26 @@ end
 # character c in an image quoted by q
 procedure .imagechar(b:*Buf, c:word, q:word)
     local tmp:[8]byte
-    if c >= 32 & c < 127 then {
+    if c >= ord(" ") & c < ord("\d") then {
         if c = q then {
-            tmp[0] := 92                    # \
+            tmp[0] := ord("\\")
             tmp[1] := c
             bputn(b, tmp, 2)
-        } else if c = 92 then bputs(b, "\\\\")
+        } else if c = ord("\\") then bputs(b, "\\\\")
         else {
             tmp[0] := c
             bputn(b, tmp, 1)
         }
         return
     }
-    if c = 8 then bputs(b, "\\b")
-    else if c = 127 then bputs(b, "\\d")
-    else if c = 27 then bputs(b, "\\e")
-    else if c = 12 then bputs(b, "\\f")
-    else if c = 10 then bputs(b, "\\n")
-    else if c = 13 then bputs(b, "\\r")
-    else if c = 9 then bputs(b, "\\t")
-    else if c = 11 then bputs(b, "\\v")
+    if c = ord("\b") then bputs(b, "\\b")
+    else if c = ord("\d") then bputs(b, "\\d")
+    else if c = ord("\e") then bputs(b, "\\e")
+    else if c = ord("\f") then bputs(b, "\\f")
+    else if c = ord("\n") then bputs(b, "\\n")
+    else if c = ord("\r") then bputs(b, "\\r")
+    else if c = ord("\t") then bputs(b, "\\t")
+    else if c = ord("\v") then bputs(b, "\\v")
     else {
         snprintf(tmp, 8, "\\x%02x", iand(c, 255))
         bputs(b, tmp)
@@ -236,15 +236,15 @@ procedure .rt_init_data()
     every c := 0 to 255 do {
         csadd(k_cset, c)
         if c < 128 then csadd(k_ascii, c)
-        if c >= 65 & c <= 90 then {
+        if c >= ord("A") & c <= ord("Z") then {
             csadd(k_ucase, c)
             csadd(k_letters, c)
         }
-        if c >= 97 & c <= 122 then {
+        if c >= ord("a") & c <= ord("z") then {
             csadd(k_lcase, c)
             csadd(k_letters, c)
         }
-        if c >= 48 & c <= 57 then csadd(k_digits, c)
+        if c >= ord("0") & c <= ord("9") then csadd(k_digits, c)
     }
     init_file(f_input, stdin, Fs_Read, "&input", 0)
     init_file(f_output, stdout, Fs_Write, "&output", 1)

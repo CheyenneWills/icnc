@@ -6,7 +6,6 @@
 
 $include "rt_types.ticn"
 
-$define KW_Progname 6
 $define D_Table  16rB00000000000000C
 $define D_Coexpr 16rB000000000000012
 $define StringLimit 16
@@ -187,7 +186,7 @@ end
 procedure .rt_errmsg(n:int32) : *byte
     local i:word
     # [dialect] the text of error 120
-    if n = 120 & icn_compat ~= 0 then return "two csets, two sets, or two tables expected"   # -U: as Unicon (&errortext)
+    if n = 120 & icn_compat = DIALECT_UNICON then return "two csets, two sets, or two tables expected"   # -U: as Unicon (&errortext)
     i := 0
     while \errtab[i].msg do {
         if errtab[i].n = n then return errtab[i].msg
@@ -441,22 +440,22 @@ end
 #---------------------------------------------------------------------------
 
 procedure .printimage(f:*byte, c:word, q:word)
-    if c >= 32 & c < 127 then {
-        if c = (34 | 39) & c = q then {
+    if c >= ord(" ") & c < ord("\d") then {
+        if c = (ord("\"") | ord("'")) & c = q then {
             fputc(92, f)
             fputc(c, f)
-        } else if c = 92 then fputs("\\\\", f)
+        } else if c = ord("\\") then fputs("\\\\", f)
         else fputc(c, f)
         return
     }
-    if c = 8 then fputs("\\b", f)
-    else if c = 127 then fputs("\\d", f)
-    else if c = 27 then fputs("\\e", f)
-    else if c = 12 then fputs("\\f", f)
-    else if c = 10 then fputs("\\n", f)
-    else if c = 13 then fputs("\\r", f)
-    else if c = 9 then fputs("\\t", f)
-    else if c = 11 then fputs("\\v", f)
+    if c = ord("\b") then fputs("\\b", f)
+    else if c = ord("\d") then fputs("\\d", f)
+    else if c = ord("\e") then fputs("\\e", f)
+    else if c = ord("\f") then fputs("\\f", f)
+    else if c = ord("\n") then fputs("\\n", f)
+    else if c = ord("\r") then fputs("\\r", f)
+    else if c = ord("\t") then fputs("\\t", f)
+    else if c = ord("\v") then fputs("\\v", f)
     else fprintf(f, "\\x%02x", iand(c, 255))
 end
 
@@ -478,7 +477,7 @@ procedure .rt_outimage(f:*byte, dp:*Desc, noimage:int32)
     if dtype(dp) = T_Cset & isvar(dp) = 0 then {
         im := rt_image(dp)
         pi := im.v
-        if im.dw > 0 & pi[0] = 38 then {
+        if im.dw > 0 & pi[0] = ord("&") then {
             rt_outstr(f, im)
             return
         }

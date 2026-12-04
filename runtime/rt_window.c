@@ -1827,19 +1827,19 @@ void
 rt_window_kw_get(int kind, Desc *d)
 {
     switch (kind) {
-        case 10:
+        case KW_Window:
             *d = kw_window;
             return;
-        case 11:
+        case KW_X:
             *d = mkint(kw_x);
             return;
-        case 12:
+        case KW_Y:
             *d = mkint(kw_y);
             return;
-        case 13:
+        case KW_Row:
             *d = mkint(kw_row);
             return;
-        case 14:
+        case KW_Col:
             *d = mkint(kw_col);
             return;
     }
@@ -1848,7 +1848,7 @@ rt_window_kw_get(int kind, Desc *d)
 int
 rt_window_kw_set(int kind, const Desc *v)
 {
-    if (kind == 10) {
+    if (kind == KW_Window) {
         if (!IsNull(*v) && !isWindow(v)) {
             rt_error(140, v);
         }
@@ -1858,25 +1858,25 @@ rt_window_kw_set(int kind, const Desc *v)
     word i = getint(v);
     WContext *wc = isWindow(&kw_window) && ((File *)kw_window.v.p)->aux ? ((WBinding *)((File *)kw_window.v.p)->aux)->wc : NULL;
     switch (kind) {
-        case 11:
+        case KW_X:
             kw_x = i;
             if (wc) {
                 kw_col = 1 + XTOCOL(wc, i);
             }
             break;
-        case 12:
+        case KW_Y:
             kw_y = i;
             if (wc) {
                 kw_row = YTOROW(wc, i);
             }
             break;
-        case 13:
+        case KW_Row:
             kw_row = i;
             if (wc) {
                 kw_y = ROWTOY(wc, i);
             }
             break;
-        case 14:
+        case KW_Col:
             kw_col = i;
             if (wc) {
                 kw_x = COLTOX(wc, i);
@@ -1890,25 +1890,25 @@ int
 rt_window_keyword(int id, Desc *res)
 {
     switch (id) {
-        case 47: /* fails until there is a display, as without graphics */
+        case KEY_INTERVAL: /* fails until there is a display, as without graphics */
             if (!display) {
                 return S_Fail;
             }
             *res = mkint(kw_interval);
             return S_Ret;
-        case 48:
+        case KEY_CONTROL:
             if (!kw_control) {
                 return S_Fail;
             }
             *res = nulldesc;
             return S_Ret;
-        case 49:
+        case KEY_META:
             if (!kw_meta) {
                 return S_Fail;
             }
             *res = nulldesc;
             return S_Ret;
-        case 50:
+        case KEY_SHIFT:
             if (!kw_shift) {
                 return S_Fail;
             }

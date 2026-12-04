@@ -99,34 +99,34 @@ inline opa
 #---------------------------------------------------------------------------
 
 const tv_subject:Tvkywd
-    T_Tvkywd, 0
+    T_Tvkywd, KW_Subject
 end
 const tv_pos:Tvkywd
-    T_Tvkywd, 1
+    T_Tvkywd, KW_Pos
 end
 const tv_random:Tvkywd
-    T_Tvkywd, 2
+    T_Tvkywd, KW_Random
 end
 const tv_trace:Tvkywd
-    T_Tvkywd, 3
+    T_Tvkywd, KW_Trace
 end
 const tv_error:Tvkywd
-    T_Tvkywd, 4
+    T_Tvkywd, KW_Error
 end
 const tv_dump:Tvkywd
-    T_Tvkywd, 5
+    T_Tvkywd, KW_Dump
 end
 const tv_progname:Tvkywd
-    T_Tvkywd, 6
+    T_Tvkywd, KW_Progname
 end
 const tv_eventsource:Tvkywd
-    T_Tvkywd, 7
+    T_Tvkywd, KW_Eventsource
 end
 const tv_eventcode:Tvkywd
-    T_Tvkywd, 8
+    T_Tvkywd, KW_Eventcode
 end
 const tv_eventvalue:Tvkywd
-    T_Tvkywd, 9
+    T_Tvkywd, KW_Eventvalue
 end
 const rt_kv_eventsource:Desc
     D_Tvkywd, tv_eventsource
@@ -138,31 +138,31 @@ const rt_kv_eventvalue:Desc
     D_Tvkywd, tv_eventvalue
 end
 const tv_window:Tvkywd
-    T_Tvkywd, 10
+    T_Tvkywd, KW_Window
 end
 const rt_kv_window:Desc
     D_Tvkywd, tv_window
 end
 const tv_x:Tvkywd
-    T_Tvkywd, 11
+    T_Tvkywd, KW_X
 end
 const rt_kv_x:Desc
     D_Tvkywd, tv_x
 end
 const tv_y:Tvkywd
-    T_Tvkywd, 12
+    T_Tvkywd, KW_Y
 end
 const rt_kv_y:Desc
     D_Tvkywd, tv_y
 end
 const tv_row:Tvkywd
-    T_Tvkywd, 13
+    T_Tvkywd, KW_Row
 end
 const rt_kv_row:Desc
     D_Tvkywd, tv_row
 end
 const tv_col:Tvkywd
-    T_Tvkywd, 14
+    T_Tvkywd, KW_Col
 end
 const rt_kv_col:Desc
     D_Tvkywd, tv_col
@@ -219,74 +219,74 @@ end
 
 procedure .rt_keyword(id:int32, res:*Desc) : int32
     local tv:Timeval, c:*CoExpr, f:*Frame
-    if id = 0 then { res[0] := nulldesc; return S_Ret }                         # &null
-    if id = 1 then return S_Fail                                                # &fail
-    if id = 2 then { mkptr(res, D_Cset, k_cset); return S_Ret }                 # &cset
-    if id = 3 then { mkptr(res, D_Cset, k_ascii); return S_Ret }                # &ascii
-    if id = 4 then { mkptr(res, D_Cset, k_letters); return S_Ret }              # &letters
-    if id = 5 then { mkptr(res, D_Cset, k_ucase); return S_Ret }                # &ucase
-    if id = 6 then { mkptr(res, D_Cset, k_lcase); return S_Ret }                # &lcase
-    if id = 7 then { mkptr(res, D_Cset, k_digits); return S_Ret }               # &digits
-    if id = 8 then { res[0] := k_input; return S_Ret }                          # &input
-    if id = 9 then { res[0] := k_output; return S_Ret }                         # &output
-    if id = 10 then { res[0] := k_errout; return S_Ret }                        # &errout
-    if id = 11 then { mkreal(res, 2.718281828459045); return S_Ret }            # &e
-    if id = 12 then { mkreal(res, 3.141592653589793); return S_Ret }            # &pi
-    if id = 13 then { mkreal(res, 1.618033988749895); return S_Ret }            # &phi
-    if id = 14 then {                                                           # &time
+    if id = KEY_NULL then { res[0] := nulldesc; return S_Ret }
+    if id = KEY_FAIL then return S_Fail
+    if id = KEY_CSET then { mkptr(res, D_Cset, k_cset); return S_Ret }
+    if id = KEY_ASCII then { mkptr(res, D_Cset, k_ascii); return S_Ret }
+    if id = KEY_LETTERS then { mkptr(res, D_Cset, k_letters); return S_Ret }
+    if id = KEY_UCASE then { mkptr(res, D_Cset, k_ucase); return S_Ret }
+    if id = KEY_LCASE then { mkptr(res, D_Cset, k_lcase); return S_Ret }
+    if id = KEY_DIGITS then { mkptr(res, D_Cset, k_digits); return S_Ret }
+    if id = KEY_INPUT then { res[0] := k_input; return S_Ret }
+    if id = KEY_OUTPUT then { res[0] := k_output; return S_Ret }
+    if id = KEY_ERROUT then { res[0] := k_errout; return S_Ret }
+    if id = KEY_E then { mkreal(res, 2.718281828459045); return S_Ret }
+    if id = KEY_PI then { mkreal(res, 3.141592653589793); return S_Ret }
+    if id = KEY_PHI then { mkreal(res, 1.618033988749895); return S_Ret }
+    if id = KEY_TIME then {
         gettimeofday(tv, &null)
         mkint(res, (tv.sec - start_tv.sec) * 1000 + (tv.usec - start_tv.usec) / 1000)
         return S_Ret
     }
-    if id = 15 then return timestr(res, "%H:%M:%S")                             # &clock
-    if id = 16 then return timestr(res, "%Y/%m/%d")                             # &date
-    if id = 17 then return cstr(res, rt_version_text)   # &version
-    if id = 18 then { mkptr(res, D_Coexpr, k_main); return S_Ret }              # &main
-    if id = 19 then { mkptr(res, D_Coexpr, k_current); return S_Ret }           # &current
-    if id = 20 then {                                                           # &source
+    if id = KEY_CLOCK then return timestr(res, "%H:%M:%S")
+    if id = KEY_DATE then return timestr(res, "%Y/%m/%d")
+    if id = KEY_VERSION then return cstr(res, rt_version_text)
+    if id = KEY_MAIN then { mkptr(res, D_Coexpr, k_main); return S_Ret }
+    if id = KEY_CURRENT then { mkptr(res, D_Coexpr, k_current); return S_Ret }
+    if id = KEY_SOURCE then {
         c := k_current.activator
         if /c then c := k_main
         mkptr(res, D_Coexpr, c)
         return S_Ret
     }
-    if id = 21 then {                                                           # &line
+    if id = KEY_LINE then {
         if \rt_curframe then mkint(res, rt_curframe.line) else mkint(res, 0)
         return S_Ret
     }
-    if id = 22 then {                                                           # &file
+    if id = KEY_FILE then {
         f := rt_curframe
         if \f & \f.proc & \f.proc.file then return cstr(res, f.proc.file)
         return cstr(res, "")
     }
-    if id = 23 then return timestr(res, "%A, %B %e, %Y  %l:%M %p")              # &dateline
-    if id = 24 then { mkint(res, k_level); return S_Ret }                       # &level
-    if id = 25 then return cstr(res, "UNIX")                                    # &features (one value)
-    if id = 26 then return cstr(res, "localhost")                               # &host
-    if id = 27 then { res[0] := k_progname; return S_Ret }                      # &progname
-    if id = 28 then {                                                           # &errornumber
+    if id = KEY_DATELINE then return timestr(res, "%A, %B %e, %Y  %l:%M %p")
+    if id = KEY_LEVEL then { mkint(res, k_level); return S_Ret }
+    if id = KEY_FEATURES then return cstr(res, "UNIX")                                    # &features (one value)
+    if id = KEY_HOST then return cstr(res, "localhost")
+    if id = KEY_PROGNAME then { res[0] := k_progname; return S_Ret }
+    if id = KEY_ERRORNUMBER then {
         if rt_errnum = 0 then return S_Fail
         mkint(res, rt_errnum)
         return S_Ret
     }
-    if id = 29 then {                                                           # &errortext
+    if id = KEY_ERRORTEXT then {
         if rt_errnum = 0 then return S_Fail
         return cstr(res, rt_errmsg(rt_errnum))
     }
-    if id = 30 then {                                                           # &errorvalue
+    if id = KEY_ERRORVALUE then {
         if rt_errnum = 0 | rt_haserrval = 0 then return S_Fail
         res[0] := rt_errval
         return S_Ret
     }
-    if id = 31 then { mkint(res, rt_gc_count); return S_Ret }                   # &collections
+    if id = KEY_COLLECTIONS then { mkint(res, rt_gc_count); return S_Ret }
     if id = (32 | 33 | 34) then { mkint(res, 0); return S_Ret }                 # storage info
-    if id = 37 then { res[0] := nulldesc; return S_Fail }                       # (unused)
-    if id >= 47 & id <= 50 then return rt_window_keyword(id, res)               # &interval &control ...
-    if id = 38 then { mkint(res, k_errno); return S_Ret }                       # &errno
-    if id = 39 then { mkint(res, time(&null)); return S_Ret }                   # &now
-    if id = 40 then return rt_event_keyword("eventsource", res)
-    if id = 41 then return rt_event_keyword("eventcode", res)
-    if id = 42 then return rt_event_keyword("eventvalue", res)
-    if id <= -1 & id >= -10 then {                                              # &ldrag ... &resize
+    if id = KEY_UNUSED then { res[0] := nulldesc; return S_Fail }                       # (unused)
+    if id >= KEY_INTERVAL & id <= KEY_SHIFT then return rt_window_keyword(id, res)               # &interval &control ...
+    if id = KEY_ERRNO then { mkint(res, k_errno); return S_Ret }
+    if id = KEY_NOW then { mkint(res, time(&null)); return S_Ret }
+    if id = KEY_EVENTSOURCE then return rt_event_keyword("eventsource", res)
+    if id = KEY_EVENTCODE then return rt_event_keyword("eventcode", res)
+    if id = KEY_EVENTVALUE then return rt_event_keyword("eventvalue", res)
+    if id <= KEY_LDRAG & id >= KEY_RESIZE then {                                              # &ldrag ... &resize
         mkint(res, evcodes[-id - 1])
         return S_Ret
     }
@@ -319,22 +319,22 @@ procedure .kwgen_resume(res:*Desc, g:*Gen) : int32
     id := g.w[0]
     i := g.w[1]
     g.w[1] +:= 1
-    if id = 0 then {
+    if id = GENKEY_FEATURES then {
         # [dialect] &features
-        if icn_compat ~= 0 then s := unicon_features[i] else s := icon_features[i]
+        if icn_compat = DIALECT_UNICON then s := unicon_features[i] else s := icon_features[i]
         if /s then return S_Fail
         cstr(res, s)
         return S_Susp
     }
     if i >= kwcounts[id] then return S_Fail
-    if id = 1 then {                                          # &collections
+    if id = GENKEY_COLLECTIONS then {
         if i = 0 then mkint(res, rt_gc_count) else mkint(res, 0)
-    } else if id = 4 then {                                     # &allocated: total, static, string, block
+    } else if id = GENKEY_ALLOCATED then {                                     # &allocated: total, static, string, block
         if i = 0 then mkint(res, rt_alloc_str + rt_alloc_blk)
         else if i = 2 then mkint(res, rt_alloc_str)
         else if i = 3 then mkint(res, rt_alloc_blk)
         else mkint(res, 0)
-    } else if id = 2 & i > 0 then mkint(res, 500000)            # &regions: fixed sizes
+    } else if id = GENKEY_REGIONS & i > 0 then mkint(res, 500000)            # &regions: fixed sizes
     else mkint(res, 0)
     return S_Susp
 end

@@ -55,7 +55,7 @@ compiler/version.icn: runtime/version runtime/errjump
 	{ echo "\$$define ICNC_VERSION \"$$(cat runtime/version)\""; \
 	  echo "\$$define ICNC_ERRJUMP \"$$(cat runtime/errjump)\""; } > $@
 
-bin/icnc-boot: compiler/icnc.icn compiler/sysgen.icn compiler/version.icn
+bin/icnc-boot: compiler/icnc.icn compiler/sysgen.icn compiler/ids.icn compiler/version.icn
 	mkdir -p bin
 	cd bin && LPATH=../compiler $(ICONT) -s -o icnc-boot ../compiler/icnc.icn
 

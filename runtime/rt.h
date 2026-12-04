@@ -417,7 +417,8 @@ extern GlobalEntry *icn_globals; /* the running program's (rt_main.ticn) */
 extern int icn_nglobals;
 extern Desc **icn_statics;
 extern int icn_nstatics;
-extern int icn_compat; /* 0 = Icon 9.5, 1 = Unicon */
+#include "ids.h" /* numbers shared with the compiler (from compiler/ids.icn) */
+extern int icn_compat;
 
 /* ---------------------------------------------------------------------
  * Runtime services.
