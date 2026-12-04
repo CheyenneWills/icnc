@@ -40,6 +40,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -48,7 +49,6 @@ volatile int rt_io_ready; /* finished jobs are waiting (read at safe points) */
 
 /* the waiting thread's read is finished (rt_thread.ticn) */
 void rt_io_finish(void *thread, int ok, const char *buf, word len, int err);
-void rt_io_finish_int(void *thread, int ok, word v, int err);
 void rt_io_finish_open(void *thread, File *f, int ok, int st);
 extern volatile int rt_gc_pending;
 extern word k_errno;
@@ -372,23 +372,26 @@ rt_stream_close(File *f)
 
 typedef struct Job {
     struct Job *next;
-    int op;      /* IO_LINE, IO_READS */
-    FILE *fp;    /* the file */
-    int fd;      /* its descriptor (a stream's, or a socket's) */
-    int stream;  /* read through q by the poll helper */
-    IoBuf *q;    /* the stream's buffer */
+    int op;       /* IO_LINE, IO_READS */
+    FILE *fp;     /* the file */
+    int fd;       /* its descriptor (a stream's, or a socket's) */
+    int stream;   /* read through q by the poll helper */
+    IoBuf *q;     /* the stream's buffer */
     int sock, untrans;
-    size_t want; /* reads(): at most this many bytes */
+    size_t want;  /* reads(): at most this many bytes */
     void *thread;
-    File *file;  /* IO_PEEK: the file being opened */
-    word pid;    /* IO_WAITPID: the process, the options */
+    File *file;   /* IO_PEEK: the file being opened */
+    word pid;     /* IO_WAITPID: the process, the options */
     int opts;
-    char *cmd;   /* IO_SYSTEM: the command (a copy) */
-    char *buf;   /* the result: bytes, count, whether there was one */
+    char *cmd;    /* IO_SYSTEM: the command (a copy) */
+    char *buf;    /* the result: bytes, count, whether there was one */
     size_t len;
     int ok, err;
-    int isint;   /* ... or an integer (IO_SYSTEM, IO_PCLOSE) */
+    int isint;    /* ... or an integer (IO_SYSTEM, IO_PCLOSE) */
     word ival;
+    int udp, fam; /* IO_CONNECT (cmd: the address), IO_GETHOST (cmd: the name) */
+    word timeout;
+    char *canon;  /* IO_GETHOST: the canonical name (buf: the addresses) */
 } Job;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -477,6 +480,17 @@ static void
 perform(Job *j)
 {
     errno = 0;
+    if (j->op == IO_CONNECT) {
+        int fd = rt_sock_connect(j->cmd, j->udp, j->fam, j->timeout);
+        j->err = errno;
+        j->ok = fd >= 0;
+        j->ival = fd;
+        return;
+    }
+    if (j->op == IO_GETHOST) {
+        j->ok = rt_host_lookup(j->cmd, j->fam, &j->canon, &j->buf, &j->len);
+        return;
+    }
     if (j->op == IO_PEEK) { /* the command wrote nothing: its status */
         j->ival = pclose(j->fp);
         j->ok = 0;
@@ -553,6 +567,19 @@ try_stream(Job *j)
     char *p;
     size_t n;
     int r;
+    if (j->op == IO_ACCEPT) { /* the listener does not block (rt_posix.c) */
+        int fd = accept(j->fd, NULL, NULL);
+        if (fd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            return 0;
+        }
+        j->ok = fd >= 0;
+        j->err = errno;
+        if (fd >= 0) {
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); /* (BSD: inherited) */
+        }
+        j->ival = fd;
+        return 1;
+    }
     if (j->op == IO_PEEK) { /* the first byte stays in the buffer */
         if (j->q->end > j->q->start) {
             j->ok = 1;
@@ -669,7 +696,7 @@ poll_helper(void *arg)
         }
         /* the buffers of these jobs' files belong to this thread */
         for (int i = 0; i < n; i++) {
-            if (pf[i].revents) {
+            if (pf[i].revents && pj[i]->q) { /* (an accept has no buffer) */
                 fill(pj[i]->q, pj[i]->fd);
             }
         }
@@ -865,6 +892,55 @@ rt_io_submit_proc(int op, word pid, int opts, const char *cmd, FILE *fp, void *t
     return 1;
 }
 
+/* hand a network operation to the helpers for thread: IO_ACCEPT on
+ * listener fd (key: the listener, so one accept waits at a time) to the
+ * poll helper; IO_CONNECT to spec (udp, fam, timeout) and IO_GETHOST of
+ * spec (fam) to the pool; 1 if handed off */
+int
+rt_io_submit_net(int op, int fd, void *key, const char *spec, int udp, int fam, word timeout, void *thread)
+{
+    Job *j;
+    if (!start() || !(j = calloc(1, sizeof(Job)))) {
+        return 0;
+    }
+    j->op = op;
+    j->fd = fd;
+    j->fp = key;
+    j->udp = udp;
+    j->fam = fam;
+    j->timeout = timeout;
+    j->thread = thread;
+    if (spec && !(j->cmd = strdup(spec))) {
+        free(j);
+        return 0;
+    }
+    pthread_mutex_lock(&mu);
+    npending++;
+    if (op == IO_ACCEPT) {
+        j->stream = 1;
+        if (streams_tail) {
+            streams_tail->next = j;
+        } else {
+            streams = j;
+        }
+        streams_tail = j;
+        pthread_mutex_unlock(&mu);
+        if (write(wake[1], "", 1) < 0) {
+            /* full: the poll helper is about to look anyway */
+        }
+        return 1;
+    }
+    if (todo_tail) {
+        todo_tail->next = j;
+    } else {
+        todo = j;
+    }
+    todo_tail = j;
+    pthread_cond_signal(&work);
+    pthread_mutex_unlock(&mu);
+    return 1;
+}
+
 /* the main thread: give every finished job's result to its thread */
 void
 rt_io_poll(void)
@@ -880,7 +956,13 @@ rt_io_poll(void)
         pthread_mutex_lock(&mu);
         npending--;
         pthread_mutex_unlock(&mu);
-        if (j->op == IO_PEEK) {
+        if (j->op == IO_ACCEPT || j->op == IO_CONNECT) {
+            rt_sock_finish(j->thread, j->ok, (int)j->ival,
+                           j->udp ? Fs_Write | Fs_Udp : Fs_Read | Fs_Write, j->err);
+        } else if (j->op == IO_GETHOST) {
+            rt_gethost_finish(j->thread, j->ok, j->canon, j->cmd, j->buf, j->len, j->err);
+            free(j->canon);
+        } else if (j->op == IO_PEEK) {
             if (!j->ok && j->fd < nbufs && bufs[j->fd] && bufs[j->fd]->owner == j->file) {
                 free(bufs[j->fd]->b); /* (the pipe is closed: not by its FILE) */
                 free(bufs[j->fd]);
@@ -1001,6 +1083,13 @@ int
 rt_io_submit_proc(int op, word pid, int opts, const char *cmd, FILE *fp, void *thread)
 {
     (void)op, (void)pid, (void)opts, (void)cmd, (void)fp, (void)thread;
+    return 0;
+}
+
+int
+rt_io_submit_net(int op, int fd, void *key, const char *spec, int udp, int fam, word timeout, void *thread)
+{
+    (void)op, (void)fd, (void)key, (void)spec, (void)udp, (void)fam, (void)timeout, (void)thread;
     return 0;
 }
 

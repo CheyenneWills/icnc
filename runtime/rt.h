@@ -454,6 +454,13 @@ void *rt_io_waiter(void);
 void rt_io_park(Desc *res);
 void rt_wait_status(char *buf, size_t n, int w, int status);
 word rt_proc_status(int op, int st);
+int rt_sock_connect(char *spec, int udp, int fam, word timeout);
+int rt_host_lookup(const char *name, int fam, char **canon, char **ips, size_t *len);
+int rt_io_submit_net(int op, int fd, void *key, const char *spec, int udp, int fam, word timeout, void *thread);
+void rt_sock_finish(void *thread, int ok, int fd, int status, int err);
+void rt_io_finish_int(void *thread, int ok, word v, int err);
+void rt_gethost_finish(void *thread, int ok, const char *canon, const char *name, const char *ips, size_t len,
+                       int err);
 int rt_errno(void);
 void rt_set_syserr(int e);
 void rt_errtext_num(int n);

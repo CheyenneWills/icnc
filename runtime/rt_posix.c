@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <time.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
 #include <pwd.h>
 #include <grp.h>
@@ -1692,8 +1693,10 @@ split_hostport(char *spec, char **host, char **port)
     return 1;
 }
 
-static int
-sock_connect(char *spec, int udp, int fam, word timeout)
+/* the connection's descriptor, or -1 with errno; pure C, so a helper can
+ * run it (doc/threads.md stage 5) */
+int
+rt_sock_connect(char *spec, int udp, int fam, word timeout)
 {
     char *host, *port;
     if (!split_hostport(spec, &host, &port)) { /* Unix-domain socket */
@@ -1866,6 +1869,11 @@ rt_sock_open(Desc name, const char *mode, word timeout, Desc *res)
                 free(key);
                 return S_Fail;
             }
+            if (!udp) {
+                /* accept() waits by poll(), never in accept itself: one
+                 * thread's accept may take the connection another saw */
+                fcntl(lfd, F_SETFL, fcntl(lfd, F_GETFL) | O_NONBLOCK);
+            }
             if (!udp && nlisteners < 64) {
                 listeners[nlisteners].name = key;
                 listeners[nlisteners].fd = lfd;
@@ -1887,17 +1895,38 @@ rt_sock_open(Desc name, const char *mode, word timeout, Desc *res)
             free(key);
             return S_Ret;
         }
-        do {
-            fd = accept(lfd, NULL, NULL);
-        } while (fd < 0 && errno == EINTR);
         free(key);
+        /* with threads, the poll helper waits for the connection */
+        void *t = rt_io_waiter();
+        if (t && rt_io_submit_net(IO_ACCEPT, lfd, &listeners[li], NULL, 0, 0, 0, t)) {
+            *res = name;
+            rt_io_park(res);
+            return S_Block;
+        }
+        for (;;) {
+            struct pollfd pf = {lfd, POLLIN, 0};
+            fd = accept(lfd, NULL, NULL);
+            if (fd >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                break;
+            }
+            poll(&pf, 1, -1);
+        }
         if (fd < 0) {
             rt_set_syserr(errno);
             return S_Fail;
         }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK); /* (BSD: inherited) */
     } else {
         free(key);
-        fd = sock_connect(spec, udp, fam, timeout);
+        /* with threads, the look-up and the connection are a helper's;
+         * the thread waits (name is kept in res meanwhile) */
+        void *t = rt_io_waiter();
+        if (t && rt_io_submit_net(IO_CONNECT, -1, NULL, spec, udp, fam, timeout, t)) {
+            *res = name;
+            rt_io_park(res);
+            return S_Block;
+        }
+        fd = rt_sock_connect(spec, udp, fam, timeout);
         if (fd < 0) {
             rt_set_syserr(errno);
             return S_Fail;
@@ -1985,6 +2014,93 @@ rt_udp_receive(Desc *res, File *f, word timeout)
     return S_Ret;
 }
 
+/* a helper made thread t's connection (fd), or failed (err): its file */
+void
+rt_sock_finish(void *t, int ok, int fd, int status, int err)
+{
+    extern Desc *rt_io_dest(void *t);
+    extern void rt_io_finish_val(void *t, Desc *d);
+    Desc *d = rt_io_dest(t); /* the name, kept there by rt_sock_open */
+    if (!ok) {
+        rt_io_finish_int(t, 0, 0, err);
+        return;
+    }
+    File *f = rt_socket_file(fd, *d, status);
+    if (status & Fs_Udp) {
+        f->status |= Fs_Udp;
+    }
+    *d = mkptr(D_File, f);
+    rt_io_finish_val(t, d);
+}
+
+/* name's addresses, by getaddrinfo: the canonical name and the addresses
+ * joined by commas (malloc'd); 0 if the look-up failed.  Pure C, so a
+ * helper can run it */
+int
+rt_host_lookup(const char *name, int fam, char **canon, char **ips, size_t *lenp)
+{
+    struct addrinfo hints, *ai, *p;
+    size_t cap = 64, len = 0;
+    char *buf;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = fam;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    if (getaddrinfo(name, NULL, &hints, &ai) != 0) {
+        return 0;
+    }
+    for (p = ai; p; p = p->ai_next) {
+        cap += INET6_ADDRSTRLEN + 1;
+    }
+    buf = malloc(cap);
+    *canon = strdup(ai->ai_canonname ? ai->ai_canonname : name);
+    if (!buf || !*canon) {
+        rt_fatal("out of memory (gethost)");
+    }
+    buf[0] = 0;
+    for (p = ai; p; p = p->ai_next) {
+        char ip[INET6_ADDRSTRLEN];
+        void *a = p->ai_family == AF_INET ? (void *)&((struct sockaddr_in *)p->ai_addr)->sin_addr
+                                          : (void *)&((struct sockaddr_in6 *)p->ai_addr)->sin6_addr;
+        if (!inet_ntop(p->ai_family, a, ip, sizeof ip)) {
+            continue;
+        }
+        len += (size_t)snprintf(buf + len, cap - len, "%s%s", len ? "," : "", ip);
+    }
+    freeaddrinfo(ai);
+    *ips = buf;
+    *lenp = len;
+    return 1;
+}
+
+/* gethost()'s record (on the main thread) */
+static Desc
+hostent(const char *canon, const char *name, const char *ips, size_t len)
+{
+    Record *r = rt_mkrec(&he_rt);
+    Desc d = mkptr(D_Record, r);
+    r->fields[0] = rt_cstr(canon);
+    r->fields[1] = rt_cstr(name);
+    r->fields[2] = rt_strdup(ips, (word)len);
+    return d;
+}
+
+/* a helper looked up thread t's host */
+void
+rt_gethost_finish(void *t, int ok, const char *canon, const char *name, const char *ips, size_t len, int err)
+{
+    extern Desc *rt_io_dest(void *t);
+    extern void rt_io_finish_val(void *t, Desc *d);
+    Desc *d = rt_io_dest(t);
+    (void)err;
+    if (!ok) {
+        rt_io_finish_int(t, 0, 0, EHOSTUNREACH);
+        return;
+    }
+    *d = hostent(canon, name, ips, len);
+    rt_io_finish_val(t, d);
+}
+
 FUNC(gethost)
 {
     UNUSED;
@@ -2026,37 +2142,21 @@ FUNC(gethost)
             fam = AF_UNSPEC;
         }
     }
-    struct addrinfo hints, *ai, *p;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = fam;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_CANONNAME;
-    if (getaddrinfo(name, NULL, &hints, &ai) != 0) {
+    /* with threads, the look-up is a helper's; the thread waits */
+    void *t = rt_io_waiter();
+    if (t && rt_io_submit_net(IO_GETHOST, -1, NULL, name, 0, fam, 0, t)) {
+        rt_io_park(res);
+        return S_Block;
+    }
+    char *canon, *ips;
+    size_t len;
+    if (!rt_host_lookup(name, fam, &canon, &ips, &len)) {
         rt_set_syserr(EHOSTUNREACH);
         return S_Fail;
     }
-    size_t cap = 64, len = 0;
-    for (p = ai; p; p = p->ai_next) {
-        cap += INET6_ADDRSTRLEN + 1;
-    }
-    char *buf = malloc(cap);
-    buf[0] = 0;
-    for (p = ai; p; p = p->ai_next) {
-        char ip[INET6_ADDRSTRLEN];
-        void *a = p->ai_family == AF_INET ? (void *)&((struct sockaddr_in *)p->ai_addr)->sin_addr
-                                          : (void *)&((struct sockaddr_in6 *)p->ai_addr)->sin6_addr;
-        if (!inet_ntop(p->ai_family, a, ip, sizeof ip)) {
-            continue;
-        }
-        len += (size_t)snprintf(buf + len, cap - len, "%s%s", len ? "," : "", ip);
-    }
-    Record *r = rt_mkrec(&he_rt);
-    *res = mkptr(D_Record, r);
-    r->fields[0] = rt_cstr(ai->ai_canonname ? ai->ai_canonname : name);
-    r->fields[1] = rt_cstr(name);
-    r->fields[2] = rt_strdup(buf, (word)len);
-    free(buf);
-    freeaddrinfo(ai);
+    *res = hostent(canon, name, ips, len);
+    free(canon);
+    free(ips);
     return S_Ret;
 }
 

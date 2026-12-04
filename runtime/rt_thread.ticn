@@ -289,6 +289,16 @@ procedure .rt_io_finish_open(t:*CoExpr, f:*File, ok:int32, st:int32)
     wake(t, S_Fail, &null)
 end
 
+# where thread t's result goes (a helper's finish in C fills it in)
+procedure .rt_io_dest(t:*CoExpr) : *Desc
+    return t.wdest
+end
+
+# a helper finished thread t's operation: the value at d (its rt_io_dest)
+procedure .rt_io_finish_val(t:*CoExpr, d:*Desc)
+    wake(t, S_Ret, d[0])
+end
+
 # a helper finished thread t's process operation: an integer result
 procedure .rt_io_finish_int(t:*CoExpr, ok:int32, v:word, err:int32)
     local d:Desc

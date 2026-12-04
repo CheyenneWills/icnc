@@ -1,0 +1,47 @@
+# threadnet.icn -- network set-up in a thread (accepting a connection,
+# connecting, looking up a host) does not stop the other threads.  The
+# program connects to itself: were the accept to stop every thread, it
+# could not finish
+global result
+procedure acceptor(port)
+    local c
+    c := open(":" || port, "na")
+    result := read(c)
+    write(c, "pong")
+    close(c)
+end
+procedure connector(port)
+    local c
+    c := open("localhost:" || port, "n")
+    write(c, "ping")
+    result := read(c)
+    close(c)
+end
+procedure lookup()
+    result := gethost("localhost")
+end
+procedure main()
+    local port, a, n, w0, t, h
+    port := 40000 + getpid() % 20000
+    a := spawn(create acceptor(port))
+    n := 0
+    w0 := msnow()
+    while msnow() - w0 < 300 do { n +:= 1; every 1 to 200 }
+    write("computed while a thread waited to accept: ", if n > 0 then "yes" else "no")
+    t := spawn(create connector(port))
+    wait(a)
+    write("the acceptor read: ", image(result))
+    result := &null
+    wait(t)
+    write("the connector read: ", image(result))
+    result := &null
+    t := spawn(create lookup())
+    wait(t)
+    write("gethost: ", image(result.name), " ", image(result.addresses))
+    write("failed connect: ", image(open("localhost:1", "n")) | "fails")
+end
+procedure msnow()
+    local t
+    t := gettimeofday()
+    return t.sec * 1000 + t.usec / 1000
+end

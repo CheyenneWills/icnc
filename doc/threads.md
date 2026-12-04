@@ -1,8 +1,8 @@
 # Helper threads: design plan
 
-Status: stages 1 to 4 are implemented (`runtime/rt_helper.c`, the `W_Io`
+Status: stages 1 to 5 are implemented (`runtime/rt_helper.c`, the `W_Io`
 wait in `runtime/rt_thread.ticn`, `read` and `reads` in
-`runtime/rt_io.ticn`).  Sections 8, 10, 11 and 13 say what they settled.
+`runtime/rt_io.ticn`).  Sections 8, 10, 11, 13 and 14 say what they settled.
 
 ## 1. Why
 
@@ -115,7 +115,7 @@ after stage 1 (section 9).
    keeps the signal's meaning (10 ms of the process's processor time) and
    sets the same flags; `THREADS=no` keeps the signal.
 4. **Processes** (done, section 13): waiting for a child (`wait`, `system()`, closing a pipe).
-5. **Network set-up**: connecting, accepting, host-name lookup.
+5. **Network set-up** (done, section 14): connecting, accepting, host-name lookup.
 6. **Messaging and SQL**: the exchanges of messaging files and ODBC
    queries.
 7. **Writing** to pipes and sockets that can fill up.
@@ -262,3 +262,27 @@ closed by a pool thread, since `pclose` waits for it.
 The pool's first job can now start the helpers, so the poll helper may
 run with no stream to wait on: its `poll` array is now sized for the wake
 pipe alone (a crash found by `threadproc`).
+
+## 14. Stage 5 as implemented
+
+Accepting a connection (`open(s, "na")`), connecting (`open(s, "n")`,
+which looks the host up first) and `gethost(name)` hand their waits to
+the helpers when the program has threads and no runtime code is
+suspended on the native stack; the thread waits and the others run.
+
+* An accept is the poll helper's (`IO_ACCEPT`): it waits until the
+  listener is readable and then accepts.  Listeners do not block (they
+  are set `O_NONBLOCK`), so an accept never waits inside `accept` itself,
+  where another thread's accept could have taken the connection; the
+  direct path likewise waits by `poll`.  Accepted sockets are made
+  blocking (BSD systems pass the flag on).
+* A connection is a pool thread's (`IO_CONNECT`): the same
+  `rt_sock_connect`, look-up and time-out included, runs there; the file
+  is made on the main thread (`rt_sock_finish`).
+* `gethost` is a pool thread's (`IO_GETHOST`): `rt_host_lookup` returns
+  plain C strings, and the record is made on the main thread
+  (`rt_gethost_finish`).
+
+As in Unicon, an accept has no time-out.  `tests/threadnet.icn` connects a
+program to itself across threads, which would hang if an accept stopped
+every thread.
