@@ -1,6 +1,8 @@
 # -U
 # objsubsc.icn -- an object's integer subscripts count its own fields
-# (not the hidden __s and __m), while !o includes them, as in Unicon
+# (not the hidden __s and __m), while !o includes them, as in Unicon.
+# Out of range (o[-4], o[5] here) Unicon reads memory past the object (and
+# assigning there is error 302); icnc fails, as for any record, by choice
 class point(x, y, z)
 end
 procedure main()

@@ -26,6 +26,14 @@ language, so most work will follow Unicon.  Both are handled the same way.
    from the sources you are tracking, configured with `ICON_HOME` and
    `UNICON_HOME` (section 2), not whatever happens to be installed.  Build
    in a copy, so that the source repositories stay clean.
+2a. **Always stay compatible with the dialect.**  Where there is any
+   question, icnc does exactly what Arizona Icon 9.5 does under Icon
+   semantics, and exactly what Unicon does under Unicon semantics, even
+   where that looks like a quirk.  No extensions that change behavior.
+   The exception is an obvious bug in a reference (including undefined or
+   memory-unsafe behavior: reading past a structure, a crash): icnc does
+   the evidently right thing instead, with a comment at the place, a note
+   in the test, and an entry in section 6.
 3. **Never edit generated files**: `runtime/builtins.def`,
    `runtime/builtins.inc`, `runtime/dialect.inc`, `runtime/version`,
    `runtime/version.h`, `runtime/errjump`, `runtime/errjump.h`,
@@ -288,9 +296,9 @@ ICNC_GCTHRESHOLD=3000`.
 
 To see a behavior, write a few lines that show it, run them under the
 reference (`$UNICON_HOME/bin/unicon -s x.icn && ./x`) and under icnc
-(`bin/icnc -U -unicon x.icn && ./x`), and compare.  Decide from the
-documentation what is intended; when the reference and the documentation
-disagree, follow the documentation, and say so in a comment.
+(`bin/icnc -U -unicon x.icn && ./x`), and compare.  Match the reference:
+when it and the documentation disagree, or its behavior looks odd, do
+what the reference does anyway (ground rule 2a), and say so in a comment.
 
 ## 6. Known, accepted differences
 
@@ -306,6 +314,14 @@ Do not try to fix these without the maintainer agreeing:
 * Threads are green threads; DBM files use LMDB; monitoring reports
   procedure events and exits only; no audio, OpenCL or `&pick`; integers
   stored in a real `array()` stay integers.
+
+Obvious bugs in a reference that icnc deliberately does not reproduce
+(ground rule 2a):
+
+* Unicon: an object's integer subscripts out of range (`o[-4]` or `o[5]`
+  for an object of three fields) read memory past the object, and
+  assigning through one is error 302 or a crash; icnc fails, as for any
+  record (`tests/objsubsc.icn`).
 
 ## 7. Before committing
 
