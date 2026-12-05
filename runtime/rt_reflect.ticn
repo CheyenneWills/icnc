@@ -11,6 +11,7 @@
 
 $include "rt_types.ticn"
 
+external dl_methodnames_inherited : word     # the configured Unicon's (runtime/probe)
 external rt_setprog(*Prog)
 
 $define P_Icon   0
@@ -157,11 +158,26 @@ function .membernames
     return S_Ret
 end
 
+# the method table of the class named by s (len bytes): its __oprec
+# global's record, once its first object was made; else null
+procedure .method_table(s:*byte, len:word) : *Record
+    local i:word, gn:*byte, g:*Desc
+    every i := 0 to icn_nglobals - 1 do {
+        gn := icn_globals[i].name
+        if strncmp(s, gn, len) = 0 & strcmp(gn + len, "__oprec") = 0 then {
+            g := icn_globals[i].var
+            if isqual(g) = 0 & dtype(g) = T_Record then return g.v
+            return &null
+        }
+    }
+    return &null
+end
+
 # the procedures that are methods of the class named by r (an object or
 # a class name); names: produce names (cooked: without the class prefix)
 procedure .class_methods(r:*Desc, names:word, cooked:word) : *List
     local s:*byte, len:word, clen:word, fromrec:word, nm:*Desc, e:*byte, l:*List, i:word
-    local g:*Desc, pn:*byte, pl:word, skip:word, v:Desc
+    local g:*Desc, pn:*byte, pl:word, skip:word, v:Desc, mt:*Record, pr:*Proc
     fromrec := 0
     if isqual(r) = 0 & dtype(r) = T_Record then {
         nm := (getrec(r)).rt.name
@@ -177,6 +193,24 @@ procedure .class_methods(r:*Desc, names:word, cooked:word) : *List
         len := clen
     } else rt_error(107, r)
     l := list_new(0, &null)
+    # [dialect] methodnames(): once the class's method table exists (its
+    # first object was made), its methods in the table's order -- its own,
+    # then the inherited ones it does not override, nearest class first --
+    # as Unicon gives them (since its f431f388: dl_methodnames_inherited,
+    # the probe); before that, and for methods(), the class's own
+    mt := &null
+    if names ~= 0 & icn_compat ~= DIALECT_ICON & dl_methodnames_inherited ~= 0 then
+        mt := method_table(s, clen)
+    if \mt then {
+        every i := 0 to mt.rt.nfields - 1 do {
+            g := mt.fields[i]
+            if g.dw ~= D_Proc then next      # (the superclasses' tables)
+            if cooked ~= 0 then v := mt.rt.fnames[i]
+            else v := (pr := g.v).name
+            list_put(l, v)
+        }
+        return l
+    }
     every i := 0 to icn_nglobals - 1 do {
         g := icn_globals[i].var
         if g.dw ~= D_Proc then next

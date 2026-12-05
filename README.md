@@ -298,7 +298,7 @@ and run `make verify`.
 | `tests/toolset.sh` | how the runners choose the reference tools |
 
 Against Icon 9.5.25 and Unicon 13.3 built from their current sources,
-icnc passes 88 of the 89 Arizona tests and 57 of the 59 Unicon tests it can
+icnc passes 88 of the 89 Arizona tests and 59 of the 61 Unicon tests it can
 compile.  The failures: `ilib` in both suites prints a set with the IPL's
 `simage`, whose element order is the order of Icon's internal hash table
 (icnc's tables hash differently; the language leaves the order

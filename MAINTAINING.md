@@ -205,6 +205,7 @@ dialect.default` is used.  The settings now are:
 | `dl_pipe_check` | `open`, `rt_io.ticn`; `rt_io_finish_open`, `rt_thread.ticn` | what `open()` of a pipe checks: 0 nothing; 1 the command's name and first byte, an empty pipe failing with 1050 (13.2); 2 the same, but 1053 when the command exited with 0 (13.3) |
 | `dl_suffix_reals` | `parse_num_cstr`, `rt_value.ticn` | a magnitude suffix may follow a decimal fraction, giving a real (`"1.5k"` is 1536.0: 13.2) |
 | `dl_suffix_large` | `parse_num_cstr`, `rt_value.ticn` | an integer with a suffix too large for a C integer is a large integer (13.3) or fails (13.2) |
+| `dl_methodnames_inherited` | `class_methods`, `rt_reflect.ticn` | `methodnames()` lists inherited methods too, from the class's method table once its first object exists (Unicon since its `f431f388`), or only the class's own |
 
 To turn a newly found difference into a setting: add a measurement to
 `probe.icn` that prints a `data` declaration, add its default to

@@ -18,6 +18,9 @@ end
 data dl_suffix_large:word
    1
 end
+data dl_methodnames_inherited:word
+   1
+end
 const unicon_arities:[]Arity
    &null, 0, 0
 end

@@ -1,0 +1,43 @@
+# -U
+# methodnames.icn -- methodnames() of a class: its own methods, and once
+# an object of it exists, the inherited ones it does not override, nearest
+# class first (as the configured Unicon gives them: the probe's
+# dl_methodnames_inherited); methods() lists the class's own
+class A(x)
+    method a2()
+    end
+    method shared()
+    end
+    method a1()
+    end
+end
+class B : A(y)
+    method b2()
+    end
+    method shared()
+    end
+    method b1()
+    end
+end
+class C : B()
+    method c1()
+    end
+    method a1()
+    end
+end
+procedure show(label, L)
+    writes(left(label, 22))
+    every writes(" ", image(!L))
+    write()
+end
+procedure main()
+    show("C, no object yet", methodnames("C"))
+    show("C, cooked", methodnames("C", 1))
+    C()
+    show("C, after one", methodnames("C"))
+    show("C object", methodnames(C()))
+    show("C object, cooked", methodnames(C(), 1))
+    show("B object", methodnames(B()))
+    show("methods(C object)", methods(C()))
+    write(image(methodnames("Nope")) | "Nope: fails")
+end
