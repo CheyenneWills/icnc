@@ -207,4 +207,5 @@ The Arizona suite passes 88 of 89 tests and Unicon's 54 of 56; the
 remaining failures depend on set hash order and on a C stack overflow that
 a stackless implementation cannot have.
 
-From here on, the history of icnc is tracked in its git commits.
+From here on, the history of icnc is tracked in its git commits, and
+`NEWS.md` sums up each release.
