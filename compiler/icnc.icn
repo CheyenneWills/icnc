@@ -1959,6 +1959,7 @@ procedure op_invoke(a)
         br(done)
         start_block(done)
     } else if /opt_shared & direct_callable(es, n) then direct_call(es, n, r, site)
+    else if /opt_shared & (nm := direct_builtin(es, n)) then builtin_call(nm, es, n, r, site)
     else invoke_generic(es, n, r, site)
     put(vstack, ent("slot", r))
 end
@@ -2035,6 +2036,83 @@ procedure direct_call(es, n, r, site)
          FRAME_RP_OFF) || ", align 4")
     c := tmpi("load i64, ptr @k_level, align 8")
     emit("store i64 " || tmpi("add i64 " || c || ", 1") || ", ptr @k_level, align 8")
+    tailcall(nf)
+    # anything else: the generic call, sharing the continuation
+    start_block(gen)
+    invoke_generic(es, n, r, site, [kb, rb, kid, rid])
+end
+
+# a call through a global that starts out holding a built-in function (it
+# may be reassigned: checked at run time), other than the two that
+# rt_invoke treats specially
+procedure direct_builtin(es, n)
+    local f, nm, e
+    if n < 0 then fail
+    f := es[1]
+    if f.kind ~== "glob" | f.val[1:8] ~== "@\"vr.g." then fail
+    nm := f.val[8:-1]
+    if (\gvars[nm]).kind ~== "builtin" | nm == ("cofail" | "EvGet") then fail
+    every e := es[2 to *es] do value_ptr(e) | fail
+    return nm
+end
+
+$define PROC_FLAGS  28                   # offsets in Proc (rt.h)
+$define PROC_BFN    40
+
+# Call a built-in function without rt_invoke when the global still holds
+# it, it is an ordinary one (not PF_Raw or PF_Extern) and tracing is off:
+# its arguments are dereferenced into an array in the frame and its C
+# function is called directly, as invoke's fast path does.  S_Block (the
+# thread waits) goes to rt_genwait; every other status to the continuation
+# the generic call shares (return, failure, suspension).
+procedure builtin_call(nm, es, n, r, site)
+    local kb, rb, kid, rid, gbl, D, isp, isb, fl, tr, c, fast, gen, wb, a, i, e, dst, A, sp, rp
+    local bfn, st, nf
+    kb := newblock("k")
+    rb := newblock("res")
+    kid := new_id(kb)
+    rid := new_id(rb)
+    gbl := "@\"g." || nm || "\""
+    D := load_desc(gbl)
+    isp := tmpi("icmp eq i64 " || D[1] || ", " || D_Proc)
+    isb := tmpi("icmp eq i64 " || D[2] || ", ptrtoint (ptr @bi_" || nm || " to i64)")
+    fl := tmpi("load i32, ptr getelementptr inbounds (i8, ptr @bi_" || nm || ", i64 " ||
+               PROC_FLAGS || "), align 4")
+    tr := tmpi("load i64, ptr @k_trace, align 8")
+    c := tmpi("and i1 " || isp || ", " || isb)
+    c := tmpi("and i1 " || c || ", " || tmpi("icmp eq i32 " || tmpi("and i32 " || fl || ", 3") || ", 0"))
+    c := tmpi("and i1 " || c || ", " || tmpi("icmp eq i64 " || tr || ", 0"))
+    fast := newblock("bc")
+    gen := newblock("bg")
+    wb := newblock("bw")
+    emit("br i1 " || c || ", label %" || fast || ", label %" || gen)
+    start_block(fast)
+    a := "%bargv" || *allocas
+    put(allocas, a || " = alloca [" || (n < 1 | n) || " x %Desc], align 8")
+    every i := 2 to *es do {
+        e := es[i]
+        dst := tmpi("getelementptr inbounds [" || (n < 1 | n) || " x %Desc], ptr " || a ||
+                    ", i64 0, i64 " || (i - 2))
+        if e.kind == "slot" then
+            emit("call void @rt_argcopy(ptr " || dst || ", ptr " || value_ptr(e) || ")")
+        else {
+            A := tmpi("load %Desc, ptr " || value_ptr(e) || ", align 8")
+            emit("store %Desc " || A || ", ptr " || dst || ", align 8")
+        }
+    }
+    sp := slotaddr(site)
+    store_desc(sp, D_Null, "0")
+    rp := slotaddr(r)
+    bfn := tmpi("load ptr, ptr getelementptr inbounds (i8, ptr @bi_" || nm || ", i64 " ||
+                PROC_BFN || "), align 8")
+    st := tmpi("call i32 " || bfn || "(ptr " || rp || ", i32 " || n || ", ptr " || a || ", ptr " ||
+               sp || ")")
+    emit("store i32 " || st || ", ptr " || tmpi("getelementptr inbounds i8, ptr %f, i64 " ||
+         FRAME_SIG_OFF) || ", align 4")
+    emit("br i1 " || tmpi("icmp eq i32 " || st || ", 3") || ", label %" || wb || ", label %" || kb)
+    # S_Block: the thread waits; it continues at kb with the status
+    start_block(wb)
+    nf := tmpi("call ptr @rt_genwait(ptr %f, i32 " || kid || ")")
     tailcall(nf)
     # anything else: the generic call, sharing the continuation
     start_block(gen)
