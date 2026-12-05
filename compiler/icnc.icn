@@ -2503,9 +2503,17 @@ procedure op_init(a)
     emit("store i8 1, ptr " || flag || ", align 1")
 end
 
+# what a return or suspension produces: a local or parameter of this frame
+# by its value (it would be dereferenced anyway: rt_pret's retderef), so the
+# runtime need not decide that; anything else as it is
+procedure result_ptr(e)
+    if e.kind == "lvar" then return value_ptr(e)
+    return addr(e)
+end
+
 procedure op_pret()
     local p, nf
-    p := addr(vstack[-1])
+    p := result_ptr(vstack[-1])
     nf := tmp()
     emit(nf || " = call ptr @rt_pret(ptr %f, ptr " || p || ")")
     tailcall(nf)
@@ -2513,7 +2521,7 @@ end
 
 procedure op_psusp()
     local p, rb, rid, nf
-    p := addr(vstack[-1])
+    p := result_ptr(vstack[-1])
     rb := newblock("pres")
     rid := new_id(rb)
     nf := tmp()
