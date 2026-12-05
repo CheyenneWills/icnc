@@ -36,3 +36,6 @@ __pycache__/
 /runtime/ids.h
 /runtime/threads
 /runtime/threads.h
+/runtime/icon.home
+/runtime/icon-builtins
+/runtime/icon-builtins.inc

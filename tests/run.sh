@@ -12,9 +12,14 @@ pass=0; fail=0; failed=""
 for t in "$@"; do
    b=${t%.icn}
    in=/dev/null; [ -f "$b.in" ] && in="$b.in"
-   # a test whose first line is "# -U" uses Unicon syntax
-   uflag=
-   if [ -f "$b.std" ]; then
+   # a test whose first line is "# -U" uses Unicon syntax; "# -icon": Icon
+   # 9.5 semantics, against the configured Arizona Icon (ICON_HOME)
+   uflag=; dflag=-unicon; iconenv=
+   if head -1 "$t" | grep -q '^# -icon'; then
+      [ -n "$ICON_HOME" ] && [ -x "$ICON_HOME/bin/icont" ] || { echo "SKIP $b (no ICON_HOME)"; continue; }
+      dflag=; iconenv="ICNC_ICONT=$ICON_HOME/bin/icont"
+      (cd "$OUT" && PATH="$ICON_HOME/bin:$PATH" icont -s -o "$b.ref" "$OLDPWD/$t") >/dev/null 2>&1 || { echo "SKIP $b (Icon's icont failed)"; continue; }
+   elif [ -f "$b.std" ]; then
       # expected output kept with the test (where the reference cannot
       # give it: nondeterministic thread scheduling, for example)
       uflag=; head -1 "$t" | grep -q '^# -U' && uflag=-U
@@ -26,7 +31,7 @@ for t in "$@"; do
       icont -s -o "$OUT/$b.ref" "$t" >/dev/null 2>&1 || { echo "SKIP $b (icont failed)"; continue; }
    fi
    [ -f "$b.std" ] || { timeout 10 "$OUT/$b.ref" < "$in" > "$OUT/$b.expect" 2>/dev/null; es=$?; }
-   if ! "$ICNC" $uflag -unicon -o "$OUT/$b.bin" "$t" 2> "$OUT/$b.cerr"; then
+   if ! env $iconenv "$ICNC" $uflag $dflag -o "$OUT/$b.bin" "$t" 2> "$OUT/$b.cerr"; then
       echo "FAIL $b (compile)"; sed 's/^/    /' "$OUT/$b.cerr" | head -5
       fail=$((fail+1)); failed="$failed $b"; continue
    fi

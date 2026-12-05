@@ -4,6 +4,7 @@
 # Unicon given only on make's command line is remembered (dialect.home)
 -include ../config.mk
 UNICON_HOME ?= $(shell cat dialect.home 2>/dev/null)
+ICON_HOME ?= $(shell cat icon.home 2>/dev/null)
 
 ifeq ($(origin CC),default)
 CC      = clang
@@ -68,7 +69,7 @@ threads.h: threads
 errjump.h: errjump
 	echo "#define ICNC_ERRJUMP_$$(tr a-z A-Z < errjump) 1" > $@
 
-librt.bc: version errjump threads $(BCS) $(IBCS)
+librt.bc: version errjump threads icon-builtins $(BCS) $(IBCS)
 	llvm-link $(BCS) $(IBCS) -o $@
 
 %.ll: %.ticn rt_types.ticn ../compiler/ids.icn $(ICNC_SYS)
@@ -114,10 +115,30 @@ dialect.inc: probe/probe.icn probe/dialect.default builtins.def dialect.home $(i
 	   mv $@.tmp$$$$ $@; s=$$?; rm -rf $$d; exit $$s; \
 	else cp probe/dialect.default $@; echo "dialect.inc: no UNICON_HOME, default settings"; fi
 
-rt_builtin.ll: builtins.inc dialect.inc
+# the built-in functions Arizona Icon has (probe/iconprobe.icn, run under
+# the configured Icon, or the default list): a program Arizona Icon
+# translated sees only these (compiler/icnc.icn reads icon-builtins;
+# rt_builtin.ticn includes icon-builtins.inc)
+icon.home: FORCE
+	@echo "$(ICON_HOME)" > $@.tmp$$$$ && (cmp -s $@.tmp$$$$ $@ && rm -f $@.tmp$$$$ || mv $@.tmp$$$$ $@)
+
+icon-builtins: probe/iconprobe.icn probe/icon-builtins.default builtins.def icon.home
+	@if [ -n "$(ICON_HOME)" ]; then \
+	   d=$$(mktemp -d) && cp probe/iconprobe.icn $$d/ && \
+	   (cd $$d && "$(ICON_HOME)/bin/icont" -s iconprobe.icn > /dev/null 2>&1) && \
+	   (cd $$d && PATH="$(ICON_HOME)/bin:$$PATH" ./iconprobe $$(sed -n 's/^BI(\(.*\))/\1/p' $(CURDIR)/builtins.def)) > $@.tmp$$$$ && \
+	   mv $@.tmp$$$$ $@; s=$$?; rm -rf $$d; echo "icon-builtins: $$(grep -vc '^#' $@) of Icon's built-ins (ICON_HOME)"; exit $$s; \
+	else cp probe/icon-builtins.default $@; echo "icon-builtins: no ICON_HOME, the default list"; fi
+
+icon-builtins.inc: icon-builtins
+	(echo "# generated from icon-builtins by the Makefile: do not edit"; \
+	 echo "const icon_bitab:[]*Proc"; grep -v '^#' icon-builtins | sed 's/.*/    bi_&/'; \
+	 echo "    &null"; echo "end") > $@
+
+rt_builtin.ll: builtins.inc dialect.inc icon-builtins.inc
 
 clean:
-	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h threads threads.h ids.h dialect.home
+	rm -f *.bc $(ISRCS:.ticn=.ll) version version.h errjump errjump.h threads threads.h ids.h dialect.home icon.home icon-builtins icon-builtins.inc
 
 FORCE:
 .PHONY: clean FORCE

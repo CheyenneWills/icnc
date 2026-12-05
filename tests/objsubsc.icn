@@ -1,0 +1,17 @@
+# -U
+# objsubsc.icn -- an object's integer subscripts count its own fields
+# (not the hidden __s and __m), while !o includes them, as in Unicon
+class point(x, y, z)
+end
+procedure main()
+    local p, i
+    p := point(1, 2, 3)
+    write(*p, " ", p[1], " ", p[2], " ", p[3], " ", p[-1], " ", p[-3])
+    write(image(p[4]) | "p[4] fails", " ", image(p[0]) | "p[0] fails")
+    p[2] := 20
+    write(p.y, " ", p["y"])
+    every i := 1 to *p do writes(name(p[i]), " ")
+    write()
+    every writes(type(!p), " ")
+    write()
+end

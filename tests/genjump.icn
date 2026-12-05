@@ -1,0 +1,21 @@
+# genjump.icn -- next and break inside the generator of an every loop
+# (jumps made while the generator's own marks are still active)
+procedure main()
+    local i, swapped, n, L
+    n := 0
+    swapped := 1
+    repeat
+        every (if /swapped then break break else swapped := &null & next) | (i := 1 to 3) do {
+            n +:= 1
+            if n < 5 then swapped := 1
+        }
+    write("n = ", n)
+    L := []
+    every (if *L < 3 then put(L, *L) & next) | (i := 7 to 9) do put(L, -i)
+    every writes(!L, " ")
+    write()
+    n := 0
+    every i := 1 to 3 do
+        every ((i = 2) & next) | (n +:= i)
+    write("n = ", n)
+end

@@ -835,9 +835,18 @@ function .table
 end
 
 function .set
-    local t:*Table, i:word, a:*Desc, l:*List, b:*Lelem, j:word
+    local t:*Table, i:word, a:*Desc, l:*List, b:*Lelem, j:word, n:word
     t := table_new(T_Set, &null)
-    every i := 0 to nargs - 1 do {
+    # [dialect] Icon 9.5: set(L), the members of a list (other arguments
+    # ignored, anything but a list or &null is error 108); Unicon: set(x1,
+    # x2, ...), each a value or a list whose elements are members
+    n := nargs
+    if icn_compat = DIALECT_ICON & n > 0 then {
+        n := 1
+        a := argv[0]
+        if a.dw ~= D_Null & (isqual(a) ~= 0 | dtype(a) ~= T_List) then rt_error(108, a)
+    }
+    every i := 0 to n - 1 do {
         a := argv[i]
         if isqual(a) = 0 & dtype(a) = T_List then {
             l := a.v
@@ -846,7 +855,7 @@ function .set
                 every j := 0 to b.nused - 1 do table_insert(t, b.slots[(b.first + j) % b.nslots], nulldesc)
                 b := b.nxt
             }
-        } else if a.dw ~= D_Null | nargs > 1 then table_insert(t, a, nulldesc)
+        } else if a.dw ~= D_Null | n > 1 then table_insert(t, a, nulldesc)
     }
     mkptr(res, D_Set, t)
     return S_Ret

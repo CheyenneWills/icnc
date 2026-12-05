@@ -97,3 +97,6 @@ $define KW_Col                  14
 # reads handed to helper threads (runtime/rt_helper.c, doc/threads.md)
 $define IO_LINE                 1       # read()
 $define IO_READS                2       # reads(f, n)
+
+# a Proc's flags (rt.h PF_Raw 1, PF_Extern 2)
+$define PF_Icon                 4       # a built-in Arizona Icon 9.5 has

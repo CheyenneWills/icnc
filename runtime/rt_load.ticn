@@ -99,6 +99,7 @@ function .load
         unlink(tpath)
         if /h | /(mp := dlsym(h, "icnp_proc_main")) then return S_Fail
     }
+    if mp.title = 0 then return S_Fail       # it has no main procedure
     P := malloc(sizeof(Prog))
     memset(P, 0, sizeof(Prog))
     P.handle := h
@@ -112,6 +113,8 @@ function .load
     P.compat := ip[0]
     ip := dlsym(h, "icnp_errconv")
     P.errconv := ip[0]
+    ip := dlsym(h, "icnp_iconfns")
+    if \ip then P.iconfns := ip[0]
     P.main := mp
     P.parent := rt_curprog
     # &input, &output and &errout: the arguments, or the loader's

@@ -169,6 +169,6 @@ external icn_statics : **Desc
 external icn_nstatics : int32
 external rt_curprog : *Prog
 # a program: its tables and its own keywords (rt_main.ticn, load())
-record .Prog(globals:*GlobalEntry, nglobals:int32, statics:**Desc, nstatics:int32, compat:int32, errconv:int32, main:*Proc, kmain:*CoExpr, input:Desc, output:Desc, errout:Desc, progname:Desc, subject:Desc, pos:word, trace:word, error:word, random:word, dump:word, parent:*Prog, nxt:*Prog, evsource:Desc, evcode:Desc, evvalue:Desc, evmask:Desc, vmask:Desc, evcaller:*CoExpr, evres:*Desc, exited:word, evcur:*CoExpr, handle:*byte)
+record .Prog(globals:*GlobalEntry, nglobals:int32, statics:**Desc, nstatics:int32, compat:int32, errconv:int32, main:*Proc, kmain:*CoExpr, input:Desc, output:Desc, errout:Desc, progname:Desc, subject:Desc, pos:word, trace:word, error:word, random:word, dump:word, parent:*Prog, nxt:*Prog, evsource:Desc, evcode:Desc, evvalue:Desc, evmask:Desc, vmask:Desc, evcaller:*CoExpr, evres:*Desc, exited:word, evcur:*CoExpr, handle:*byte, iconfns:int32)
 external strlen(*byte) : uword
 external anycmp(*Desc, *Desc) : int32

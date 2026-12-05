@@ -1,0 +1,23 @@
+# -icon
+# iconmode.icn -- Icon 9.5 semantics where Unicon differs, for a program
+# Arizona Icon translated: only Icon's built-in functions exist, set()
+# takes one list, Unicon's open modes are invalid; and, as in both, 0 ^ 0
+# is an error and writes() returns its last argument
+procedure main()
+    &error := -1                      # errors become failure, counted below
+    write("max: ", image(max))
+    write("proc(max): ", image(proc("max")) | "fails")
+    write("proc(iand): ", image(proc("iand")))
+    write("set(L): ", *set([1, 2, 2]))
+    (set(1, 2), write("set(1, 2): no error")) | write("set(1, 2): error ", &errornumber)
+    (set ! [1, 2], write("set![1, 2]: no error")) | write("set![1, 2]: error ", &errornumber)
+    (max(1, 2), write("max(1, 2): no error")) | write("max(1, 2): error ", &errornumber)
+    (open(":54321", "na"), write("open(na): no error")) | write("open(na): error ", &errornumber)
+    (0 ^ 0, write("0 ^ 0: no error")) | write("0 ^ 0: error ", &errornumber)
+    (0 ^ -1, write("0 ^ -1: no error")) | write("0 ^ -1: error ", &errornumber)
+    write("2 ^ 0: ", 2 ^ 0)
+    write("writes(5): ", image(writes(5)))
+    write("writes(&null): ", image(writes(&null)))
+    write("writes(): ", image(writes()))
+    (writes(&null) ~== ".", write("writes(&null) ~== \".\": no error")) | write("writes(&null) ~== \".\": error ", &errornumber)
+end

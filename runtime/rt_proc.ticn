@@ -405,7 +405,10 @@ procedure .rt_invoke(f:*Frame, argv0:*Desc, n:int32, res:*Desc, site:*Desc, k:in
             return &null
         }
         # an ordinary built-in function: its arguments dereferenced
-        if p.kind = P_Builtin & p.flags = 0 & n >= 0 & p ~= bi_cofail & p ~= bi_EvGet then {
+        # (PF_Icon only marks Icon 9.5's built-ins for lookups by name: such a
+        # built-in is still an ordinary one)
+        if p.kind = P_Builtin & iand(p.flags, ior(PF_Raw, PF_Extern)) = 0 & n >= 0 & p ~= bi_cofail &
+           p ~= bi_EvGet then {
             tmp := stack_alloc((n + 1) * sizeof(Desc))
             every i := 0 to n - 1 do deref(args[i], tmp[i])
             site.dw := D_Null

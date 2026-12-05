@@ -1,0 +1,3 @@
+# recmain.icn -- main may be a record constructor; the program runs it
+# and ends normally, as under iconx
+record main()

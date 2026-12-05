@@ -1,0 +1,5 @@
+# nomain.icn -- a program without a main procedure compiles, and fails at
+# startup with error 117, as under iconx
+procedure helper()
+    write("not reached")
+end

@@ -201,9 +201,14 @@ prog.icn --icont -c--> prog.u (ucode) --icnc--> prog.ll (LLVM IR) --clang -flto-
   installed Icon or Unicon (the IPL, Unicon's `uni/lib`).  Library modules
   are compiled from source along with the program.
 * **Semantics** follow Arizona Icon 9.5.  Where Unicon differs (for
-  example `list(n)`, string invocation, `&features`, error messages), the
-  `-unicon` option selects Unicon's behavior; `-U` implies the Unicon
-  front end.
+  example `list(n)`, `set`, string invocation, `&features`, error
+  messages), the `-unicon` option selects Unicon's behavior; `-U` implies
+  the Unicon front end.
+* **Built-in functions follow the translator**, as each language's linker
+  does: a program translated by Arizona Icon's `icont` sees only Icon
+  9.5's functions (names such as `max` or `fork` are ordinary variables
+  there), one translated by Unicon (`-U`, or Unicon's `icont`) sees
+  Unicon's.
 * **Testing** compares icnc's output with the reference implementations:
   Arizona Icon's test suite, Unicon's `tests/general`, and Unicon's own
   output for focused tests of each feature.

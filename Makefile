@@ -96,7 +96,7 @@ DOCDIR ?= $(PREFIX)/share/doc/icnc
 install: bin/icnc runtime/icnc.conf
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(DOCDIR)"
 	install -m 755 bin/icnc "$(DESTDIR)$(BINDIR)/icnc"
-	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version runtime/errjump runtime/threads "$(DESTDIR)$(LIBDIR)/"
+	install -m 644 runtime/librt.bc runtime/builtins.def runtime/version runtime/errjump runtime/threads runtime/icon-builtins "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 runtime/icnc.conf "$(DESTDIR)$(LIBDIR)/"
 	install -m 644 README.md LICENSE HISTORY.md MAINTAINING.md "$(DESTDIR)$(DOCDIR)/"
 

@@ -135,13 +135,15 @@ procedure .do_write(res:*Desc, nargs:int32, argv:*Desc, f0:*File, nl:word) : int
             res[0] := a
             next
         }
+        # the result is the last argument itself, as in Icon (writes(5) is
+        # 5, writes(&null) is &null)
         if a.dw = D_Null then {
-            mkstr(res, &null, 0)
+            res[0] := nulldesc
             next
         }
         if rt_cnv_str(a, s) = 0 then rt_error(109, a)
         outs(fp, sp, s)
-        res[0] := s
+        res[0] := a[0]
     }
     if nl ~= 0 then outnl(fp, sp)
     return S_Ret
@@ -244,6 +246,9 @@ function .open
     local i:word, c:word, m:*byte, cname:*byte, fp:*byte, d:*byte, f:*File, mp:*byte, t:word
     name := get_str(arg(nargs, argv, 0))
     if nullarg(nargs, argv, 1) ~= 0 then mkstr(mode, "r", 1) else mode := get_str(argv[1])
+    # [dialect] Icon 9.5 has no network (n), messaging (m), DBM (d) or SQL
+    # (o) files: error 209, as iconx says
+    if icn_compat = DIALECT_ICON & hasany(mode, "nNmMdDoO") ~= 0 then rt_error(209, mode)
     # Unicon's special files: sockets, windows, DBM, messaging, ODBC
     if hasany(mode, "gGxXdDmMoO") ~= 0 then
         return rt_special_open_p(name, rt_cname(mode), nargs, argv, res)

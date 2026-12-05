@@ -10,12 +10,20 @@ record .Arity(p:*Proc, n:word, icononly:word)
 
 $include "builtins.inc"
 $include "dialect.inc"          # the configured Unicon's settings (probe/probe.icn)
+$include "icon-builtins.inc"    # the ones Arizona Icon has (probe/iconprobe.icn)
 
 external icn_compat : int32
+external icn_iconfns : int32
 
 # the parameter counts (Icon 9.5's, where they differ, unless -U)
 procedure .rt_init_arity()
     local i:word
+    # mark the built-ins Arizona Icon has (rt_builtin_lookup)
+    i := 0
+    while \icon_bitab[i] do {
+        icon_bitab[i].flags := ior(icon_bitab[i].flags, PF_Icon)
+        i +:= 1
+    }
     i := 0
     while \arities[i].p do {
         # [dialect] Icon 9.5 parameter counts unless -unicon
@@ -41,7 +49,12 @@ procedure .rt_builtin_lookup(s:*Desc) : *Proc
     local i:word, p:*Proc
     every i := 0 to NBUILTINS - 1 do {
         p := bitab[i]
-        if p.name.dw = s.dw & memcmp(p.name.v, s.v, s.dw) = 0 then return p
+        if p.name.dw = s.dw & memcmp(p.name.v, s.v, s.dw) = 0 then {
+            # [dialect] a program Arizona Icon translated sees only Icon
+            # 9.5's built-ins, as its linker does (compiler/icnc.icn)
+            if icn_iconfns ~= 0 & iand(p.flags, PF_Icon) = 0 then return &null
+            return p
+        }
     }
     return &null
 end

@@ -29,7 +29,8 @@ language, so most work will follow Unicon.  Both are handled the same way.
 3. **Never edit generated files**: `runtime/builtins.def`,
    `runtime/builtins.inc`, `runtime/dialect.inc`, `runtime/version`,
    `runtime/version.h`, `runtime/errjump`, `runtime/errjump.h`,
-   `runtime/threads`, `runtime/threads.h`,
+   `runtime/threads`, `runtime/threads.h`, `runtime/icon-builtins`,
+   `runtime/icon-builtins.inc`,
    `runtime/ids.h` and `compiler/version.icn` are rebuilt by the
    Makefiles.  Change their sources instead.  The version comes from git;
    to release one, tag the commit (`git tag -a v0.02`).
@@ -123,7 +124,9 @@ ahead of it, so a stray use of an installed tool fails visibly.
 4. For each failure, find the cause (section 5) and fix it at the place
    section 4 gives.  Rerun the single test while working:
    `tests/suite.sh NAME`, `tests/arizona.sh NAME`, `tests/run.sh NAME.icn`;
-   `KEEP=1` keeps the outputs for `diff`.
+   `KEEP=1` keeps the outputs for `diff`.  A focused test whose first line
+   is `# -U` uses Unicon syntax; `# -icon` makes `run.sh` check it with
+   Icon 9.5 semantics against the configured Arizona Icon.
 5. When everything passes except the known differences (section 6),
    update the results in `README.md` (section "Tests and verifying
    compatibility"), add a paragraph to `HISTORY.md`, and commit.
@@ -165,6 +168,16 @@ Unicon's single `name.u`, or Icon 9.5's `name.u1` and `name.u2`, which
   the old behavior, make it a `[dialect]` branch on `icn_compat`.
 * A function the probe reports as **no longer built in**: keep it unless
   Icon 9.5 lacks it too and it conflicts with something.
+* **Which built-ins a program sees follows its translator**, as each
+  language's linker does: ucode from Arizona Icon (`name.u1`/`.u2`) sees
+  only the functions Icon 9.5 has, ucode from Unicon all of icnc's.  The
+  list of Icon's is made at build time by `runtime/probe/iconprobe.icn`
+  run under the configured Arizona Icon (`runtime/icon-builtins`; without
+  one, `runtime/probe/icon-builtins.default`).  The compiler binds names
+  only to those (`read_icon_builtins`), and the runtime's lookup by name
+  (`proc`, string invocation) hides the others (`PF_Icon`).  A new
+  built-in that Icon 9.5 also has is found by the probe; regenerate the
+  default list when adding one.
 
 ### 4.3 Behaviors that are settings (the probe)
 

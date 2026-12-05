@@ -35,6 +35,7 @@ external icnp_nglobals : int32
 external icnp_statics : [0]*Desc
 external icnp_nstatics : int32
 external icnp_compat : int32
+external icnp_iconfns : int32
 external icnp_errconv : int32
 external icnp_proc_main : Proc
 external malloc(uword) : *byte
@@ -141,6 +142,7 @@ end
 # load() while its code runs (rt_setprog)
 global icn_globals:*GlobalEntry, icn_nglobals:int32, icn_statics:**Desc, icn_nstatics:int32
 global icn_compat:int32, icn_errconv:int32
+global icn_iconfns:int32               # the program sees only Icon 9.5's built-ins (rt_builtin.ticn)
 global rt_curprog:*Prog, rt_progs:*Prog     # the running program; all of them
 global rt_evon:int32                        # the running program is being monitored
 
@@ -627,6 +629,7 @@ procedure .hostprog()
     p.statics := icnp_statics
     p.nstatics := icnp_nstatics
     p.compat := icnp_compat
+    p.iconfns := icnp_iconfns
     p.errconv := icnp_errconv
     p.main := icnp_proc_main
     p.evsource := p.evcode := p.evvalue := p.evmask := p.vmask := nulldesc
@@ -636,6 +639,7 @@ procedure .hostprog()
     icn_statics := p.statics
     icn_nstatics := p.nstatics
     icn_compat := p.compat
+    icn_iconfns := p.iconfns
     icn_errconv := p.errconv
     rt_curprog := p
 end
@@ -673,6 +677,7 @@ procedure .rt_setprog(p:*Prog)
     icn_statics := p.statics
     icn_nstatics := p.nstatics
     icn_compat := p.compat
+    icn_iconfns := p.iconfns
     icn_errconv := p.errconv
     rt_curprog := p
     rt_evon := 0
@@ -699,6 +704,12 @@ procedure .main(argc:int32, argv:**byte) : int32
     k_current := k_main
     k_main.prog := rt_curprog
     rt_curprog.kmain := k_main
+    # no main procedure (an empty one, icnc.icn): error 117, as iconx says it
+    if icnp_proc_main.title = 0 then {
+        fflush(stdout)
+        fprintf(stderr, "\nRun-time error 117 in startup code\n%s\n", rt_errmsg(117))
+        exit(1)
+    }
     # like iconx, the argument list exists only if main takes it
     call[1] := nulldesc
     mkptr(call[0], D_Proc, icnp_proc_main)
