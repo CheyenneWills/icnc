@@ -345,13 +345,32 @@ procedure .parse_num_cstr(p:*byte, out:*Desc) : int32
 end
 
 procedure .parse_num(s:*byte, n:word, out:*Desc) : int32
-    local sbuf:[512]byte, buf:*byte, heap:*byte, ok:int32
+    local sbuf:[512]byte, buf:*byte, heap:*byte, ok:int32, i:word, neg:int32, v:word
     while n > 0 & isspace(s[0]) ~= 0 do {
         s +:= 1
         n -:= 1
     }
     while n > 0 & isspace(s[n - 1]) ~= 0 do n -:= 1
     if n <= 0 then return 0
+    # the common case, an integer of up to 18 decimal digits (which fits a
+    # word), directly: no copy, no strtoull
+    i := 0
+    neg := 0
+    if s[0] = (ord("+") | ord("-")) then {
+        if s[0] = ord("-") then neg := 1
+        i := 1
+    }
+    if n > i & n - i <= 18 then {
+        v := 0
+        while i < n & isdigit(s[i]) ~= 0 do {
+            v := v * 10 + s[i] - ord("0")
+            i +:= 1
+        }
+        if i = n then {
+            if neg ~= 0 then mkint(out, -v) else mkint(out, v)
+            return 1
+        }
+    }
     heap := &null
     buf := sbuf
     if n >= 512 then {
