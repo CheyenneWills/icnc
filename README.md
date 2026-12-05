@@ -314,14 +314,24 @@ happen in a stackless implementation.
 ### Performance
 
 `bench/run.py` times the benchmark programs that come with Unicon (plus
-Arizona Icon's `ipxref`) under each implementation it finds.  On an AMD
-Ryzen 9 9950X, the geometric mean over 15 programs:
+Arizona Icon's `ipxref`) under each implementation it finds, checking each
+one's output against the Unicon interpreter's.  On an AMD Ryzen 9 9950X
+(median of 5 runs; Unicon 13.3 built from its sources at fbe46e32, gcon
+v0.10.0), the geometric mean of icnc's speedup over the programs each
+implementation runs:
 
-| Compared with | icnc is |
-|---|---:|
-| Unicon interpreter (`iconx`) | 3.6× faster |
-| Unicon compiler (`iconc`, 10 programs it compiles) | 1.2× faster |
+| Compared with | icnc is | Programs |
+|---|---:|---:|
+| Unicon interpreter (`iconx`) | 2.4× faster | 15 |
+| Arizona Icon 9.5's interpreter | 4.6× faster | 7 (Icon syntax) |
+| Unicon's compiler (`iconc`) | 1.3× faster | 13 it compiles |
+| gcon | 1.9× faster | 8 |
+| jcon | 2.6× faster | 4 |
 
+icnc is faster than `iconc` on 11 of those 13 programs (fannkuch about
+even) and slower on two that spend their time in small procedure calls
+(spectral-norm 0.84×, ipxref 0.89×).  NEWS.md has the figures each
+release was measured at.
 `bench/perf-profile.sh` profiles the compiled benchmarks with `perf`.
 
 ### Layout
@@ -344,6 +354,7 @@ Ryzen 9 9950X, the geometric mean over 15 programs:
 | `version.sh`, `VERSION` | icnc's version (from git, or filled in by `git archive`) |
 | `bench/` | the benchmark harness and the perf script |
 | `HISTORY.md` | how icnc came to be |
+| `NEWS.md` | what each release brings |
 | `MAINTAINING.md` | how to keep icnc current with Icon and Unicon |
 | `runtime/probe/` | the build-time probe of the configured Unicon (`dialect.inc`) |
 
